@@ -425,3 +425,29 @@ test("canceling a held conversation reply prevents delivery after the worker bec
   expect(f.prefs.read().queuedDecisions).toEqual({});
   expect(f.sent).toBeEmpty();
 });
+
+test("a card whose session is closed still takes a reply, and the reply wakes that session", async () => {
+  // 2026-12-01: a closed (resting) session's card showed "the session ended, no reply can be sent" with no input.
+  // Paseo resumes a closed session when it receives a message, so the person's reply goes to it.
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  const card = await f.row();
+  expect(card.keptQuestion?.ended).toBe(true);
+  expect(card.decision?.source).toBe("conversation");
+  await f.send({ version: card.decision.version });
+  expect(f.sent.map(item => item.id)).toEqual(["worker"]);
+  expect(f.sent[0].text).toContain("한 줄로 해 주세요.");
+  // A coordination request from the same card goes to the coordinator.
+  const g = await fixture();
+  g.actors.worker.status = "closed";
+  const other = await g.row();
+  await g.send({ version: other.decision.version, action: "coordinate", recipientId: "coordinator", text: "이 세션 대신 처리해 줘" });
+  expect(g.sent.map(item => item.id)).toEqual(["coordinator"]);
+  // A closed session waiting on a permission or in error still takes nothing.
+  const h = await fixture();
+  h.actors.worker.status = "closed";
+  const waiting = await h.row();
+  h.actors.worker.attentionReason = "error";
+  await expect(h.send({ version: waiting.decision.version })).rejects.toThrow();
+  expect(h.sent).toEqual([]);
+});

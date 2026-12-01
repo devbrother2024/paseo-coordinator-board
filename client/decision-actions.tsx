@@ -214,10 +214,12 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
       <Button theme={theme} {...named(t(...completion.label))} disabled={busy || replyPhotos.reading}
         onPress={() => { setError(null); setCoordination({ recipientId: coordinator!, text: t(...completion.text) }); }} />
     </View>}
-    {kept?.ended ? <Text style={{ color: c.foregroundMuted }}>
-      {t("세션이 끝났거나 찾을 수 없어 답을 보낼 수 없습니다. 코디네이터가 처리 여부를 판단합니다.",
-        "The session ended or cannot be found, so no reply can be sent. The coordinator judges whether it was handled.")}
-    </Text> : formal || !decision ? formal && (pendingRequests ?? <Text style={{ color: c.foregroundMuted }}>
+    {/* A closed session is resting: a reply wakes it, so the card keeps its input (2026-12-01). */}
+    {kept?.ended && !formal && decision && <Text style={{ color: c.foregroundMuted }}>
+      {t("세션이 쉬고 있습니다. 답을 보내면 세션이 다시 깨어나 받습니다.",
+        "The session is resting. Sending a reply wakes it up to take the reply.")}
+    </Text>}
+    {formal || !decision ? formal && (pendingRequests ?? <Text style={{ color: c.foregroundMuted }}>
       {t("승인 요청은 작업 세션에서 확인해 주세요.", "Review the approval request in the work session.")}
     </Text>) : <>
 

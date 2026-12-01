@@ -13,7 +13,7 @@ import { canChangeQueue, type QueueAction } from "../shared/busy-delivery";
 import type { WorkImage } from "../shared/work-images";
 import { classify, ConversationReader, scanOf } from "./conversation";
 import { isCurrentMembership, managedSessions } from "./session-links";
-import { canReceiveBoardInput } from "./discovery";
+import { canReceiveBoardInput, canWakeForReply } from "./discovery";
 import { discoverBoardSessions } from "./board-sessions";
 import { withAssignmentHost } from "./host-assignment";
 import type { NoteStore } from "./notes";
@@ -135,7 +135,9 @@ export class DecisionSender {
 
     const activeReply = row.status === "running" && input.action === "reply" && row.id === destination.id;
     if (queuedId && (row.status==="closed" || row.status==="error")) throw Error(changed);
-    if (row.nativePending || (row.status !== "idle" && !activeReply)) throw Error(blocked);
+    // A closed session is resting: the person's reply wakes it (2026-12-01: its cards showed no input).
+    const resting = row.status === "closed" && !queuedId;
+    if (row.nativePending || (row.status !== "idle" && !activeReply && !resting)) throw Error(blocked);
     requireScope(this.store.read(), input);
     const evidence = await this.reader.read(paseo, row, true, {openReply:activeReply});
     if (!evidence) throw Error(changed);
@@ -148,7 +150,8 @@ export class DecisionSender {
       if (!agent || agent.id !== id || agent.internal || agent.archivedAt) throw Error(changed);
       const runningReply = activeReply && agent.status === "running" && agent.activeTurn &&
         !agent.pendingPermissions.length && agent.attentionReason !== "permission" && agent.attentionReason !== "error";
-      if (!runningReply && !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId)) throw Error(blocked);
+      if (!runningReply && !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId) &&
+        !(!queuedId && canWakeForReply(agent))) throw Error(blocked);
       if (id === input.sessionId && row.activityAt !== agent.updatedAt) throw Error(changed);
     }
     const note = this.notes.visible(new Set([row.id]))[row.id];

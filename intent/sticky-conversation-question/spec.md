@@ -88,7 +88,7 @@ Intent: [intent.md](intent.md)
 
 - 카드 머리 아래 한 줄(있는 것만, ` · `로 이음): "오래된 질문", "세션 끝남 · 미처리", "세션에 답했을 수 있음 · 확인" 또는 "이 뒤로 세션이 n번 더 말함 · 아직 답 없음". 영어: "Old question", "Session ended · Not handled", "You may have answered in the session · Check", "The session spoke n more times since · No answer yet".
 - **처리됨으로 닫기** / **Close as handled**. "이 세션의 이전 미처리 질문" 목록과 질문마다 같은 버튼.
-- 끝난 세션의 카드는 답 입력을 내지 않고 "세션이 끝났거나 찾을 수 없어 답을 보낼 수 없습니다. 처리됐으면 처리됨으로 닫아 주세요."를 보인다.
+- 닫힌(쉬는) 세션의 카드는 답 입력을 그대로 내고 "세션이 쉬고 있습니다. 답을 보내면 세션이 다시 깨어나 받습니다."를 보인다. 사람이 쓴 답과 조율 요청은 닫힌 세션도 받는다(Paseo가 메시지로 깨운다, `canWakeForReply`). 권한 대기·오류·보관 세션은 받지 않는다(2026-12-01 유지관리자 요청: 처리 필요 카드가 보드에서 처리할 수 없게 남았다).
 - 오래된 질문 카드는 흐리게 그린다. (대체됨: `coordinator-judges-open-questions` 뒤 흐림과 "오래된 질문" 표시는 없다.)
 
 ## 3. 경계와 실패
