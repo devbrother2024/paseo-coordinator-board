@@ -451,3 +451,24 @@ test("a card whose session is closed still takes a reply, and the reply wakes th
   await expect(h.send({ version: waiting.decision.version })).rejects.toThrow();
   expect(h.sent).toEqual([]);
 });
+
+test("a reply to a closed session's card reads its record fresh, after a restart or when closing moved its timestamp", async () => {
+  // Codex on #81: the delivery read only the cache for a closed session, so an empty cache (plugin restart) or a new
+  // close timestamp turned every reply into "changed".
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  const card = await f.row();
+  const version = card.decision.version;
+  // Closing moved the timestamp after the card was shown: the cached excerpt no longer matches.
+  f.actors.worker.updatedAt = "2";
+  await f.row();
+  await f.send({ version, requestKey: "send-000000002" });
+  expect(f.sent.map(item => item.id)).toEqual(["worker"]);
+  // A restarted plugin: a new reader with nothing cached.
+  const g = await fixture();
+  g.actors.worker.status = "closed";
+  const shown = await g.row();
+  const restarted = new DecisionSender(g.prefs, g.notes, new ConversationReader());
+  await restarted.send(g.sdk, sendDecision.input.parse({ ...g.input, version: shown.decision.version, requestKey: "send-000000003" }));
+  expect(g.sent.map(item => item.id)).toEqual(["worker"]);
+});

@@ -139,7 +139,8 @@ export class DecisionSender {
     const resting = row.status === "closed" && !queuedId;
     if (row.nativePending || (row.status !== "idle" && !activeReply && !resting)) throw Error(blocked);
     requireScope(this.store.read(), input);
-    const evidence = await this.reader.read(paseo, row, true, {openReply:activeReply});
+    // A resting session's record is read fresh: the cache may be empty (plugin restart) or older than its close.
+    const evidence = await this.reader.read(paseo, row, true, {openReply:activeReply, closed:resting});
     if (!evidence) throw Error(changed);
     const targets = row.id === destination.id ? [destination] : [row, destination];
     const latest = await Promise.all(targets.map(target => {
