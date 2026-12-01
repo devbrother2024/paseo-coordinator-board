@@ -13,7 +13,7 @@ export function keptQuestionNotice(session: Pick<SessionRow, "keptQuestion" | "d
   const line: [string, string] | null = kept.verdict === "needed"
     ? (todo ? ["처리 필요 · " + todo, "Needs your decision · " + todo] : ["처리 필요", "Needs your decision"])
     : null;
-  return { key: kept.key, ended: !!kept.ended, line, older: kept.older ?? [], verdictEvidence: kept.verdictEvidence };
+  return { key: kept.key, ended: !!kept.ended, gone: !!kept.gone, line, older: kept.older ?? [], verdictEvidence: kept.verdictEvidence };
 }
 
 type OlderQuestion = NonNullable<NonNullable<SessionRow["keptQuestion"]>["older"]>[number];

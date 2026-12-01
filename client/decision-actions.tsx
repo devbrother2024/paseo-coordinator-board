@@ -214,7 +214,12 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
       <Button theme={theme} {...named(t(...completion.label))} disabled={busy || replyPhotos.reading}
         onPress={() => { setError(null); setCoordination({ recipientId: coordinator!, text: t(...completion.text) }); }} />
     </View>}
-    {/* A closed session is resting: a reply wakes it, so the card keeps its input (2026-12-01). */}
+    {/* A closed session is resting: a reply wakes it, so the card keeps its input (2026-12-01). A session the board can no
+        longer find (archived, deleted, unreachable) takes no reply: the card says so and how to close it. */}
+    {kept?.gone ? <Text style={{ color: c.foregroundMuted }}>
+      {t("세션이 보관·삭제됐거나 연결할 수 없어 답을 보낼 수 없습니다. 처리됐으면 근거·이력 보기의 처리된 것으로 직접 닫기로 닫아 주세요.",
+        "The session was archived, deleted or cannot be reached, so no reply can be sent. If it was handled, close it with Close as handled yourself under Evidence and history.")}
+    </Text> : <>
     {kept?.ended && !formal && decision && <Text style={{ color: c.foregroundMuted }}>
       {t("세션이 쉬고 있습니다. 답을 보내면 세션이 다시 깨어나 받습니다.",
         "The session is resting. Sending a reply wakes it up to take the reply.")}
@@ -302,6 +307,7 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
           <Button theme={theme} {...named(t("취소", "Cancel"))} disabled={busy || editorPhotos.reading} onPress={() => { setCoordination(null); setError(null); editorPhotos.clear(); }} />
         </View>
       </View>}
+    </>}
     </>}
     {(formal || !decision) && renderClarification?.("ask")}
     <View style={{ alignItems: "flex-start", gap: 4 }}>

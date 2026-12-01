@@ -168,8 +168,9 @@ test("does not close (5): a session that works, ends, is archived or cannot be f
   // Ended, or gone from the list (archived, host unreachable): the card stays as ended.
   const ended = snapshot(scope, null, row({ status: "closed", lane: "idle" }));
   expect(ended).toMatchObject({ lane: "human", keptQuestion: { key, ended: true } });
-  // The card says so in place of the reply box; no extra line before the coordinator judges.
-  expect(keptQuestionNotice(ended)?.ended).toBe(true);
+  // A listed closed session is resting: a reply wakes it, so the card keeps its input.
+  expect(keptQuestionNotice(ended)).toMatchObject({ ended: true, gone: false });
+  expect(ended.keptQuestion.gone).toBeUndefined();
   // The question scrolled out of what the board reads: still open from the record.
   const scrolled = snapshot(scope, excerpt(page([reply], { entries: [entry(reply, 900)] })));
   expect(scrolled).toMatchObject({ lane: "human", keptQuestion: { key } });
@@ -338,7 +339,9 @@ test("sessions the board can no longer find stay as ended cards, within the sele
   scope.raisedQuestions.elsewhere = { ...scope.raisedQuestions.worker, projectId: "q" };
   const rows = recordedSessionRows(scope, new Set(["p"]), new Set(), undefined, NOW);
   expect(rows.map(r => r.id)).toEqual(["worker"]);
-  expect(rows[0]).toMatchObject({ status: "closed", lane: "human", title: "Release prep", keptQuestion: { ended: true } });
+  expect(rows[0]).toMatchObject({ status: "closed", lane: "human", title: "Release prep", keptQuestion: { ended: true, gone: true } });
+  // Gone (archived, deleted, unreachable): no reply can reach it, unlike a resting closed session (Bugbot on #81).
+  expect(keptQuestionNotice({ ...rows[0], decision: { source: "conversation" } } as any)).toMatchObject({ ended: true, gone: true });
   // A session still listed (in another project now) is left to that scope.
   expect(recordedSessionRows(scope, new Set(["p"]), new Set(["worker"]), undefined, NOW)).toEqual([]);
   const card = rows[0];
