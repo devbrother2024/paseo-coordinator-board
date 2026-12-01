@@ -81,8 +81,8 @@ test("a board reply in the conversation shows the person's words and keeps the f
 test("a folded question shows the chosen options, never the answer's own words, and folds only on a choice", () => {
   const question = chatQuestionItem(asked, "complete")!.items[0].data.block;
   expect(foldedAnswer({ state: "answered", reply: "Q1 · Where should the cache live?: A · Memory", viaBoard: true }, question))
-    .toEqual({ viaBoard: true, picks: { 0: ["A"] } });
-  expect(foldedAnswer({ state: "answered", reply: "Q1은 B로", viaBoard: false }, question)).toEqual({ viaBoard: false, picks: { 0: ["B"] } });
+    .toEqual({ viaBoard: true, picks: { 0: ["A"] }, complete: true });
+  expect(foldedAnswer({ state: "answered", reply: "Q1은 B로", viaBoard: false }, question)).toEqual({ viaBoard: false, picks: { 0: ["B"] }, complete: true });
   // A pasted clipboard or a follow-up question chooses nothing: the question does not fold.
   const pasted = JSON.stringify({ type: "excalidraw/clipboard", elements: [{ text: "x".repeat(500) }] }) + "\nWhich computer was it?";
   expect(foldedAnswer({ state: "answered", reply: pasted, viaBoard: false }, question)).toBeNull();
@@ -111,4 +111,22 @@ test("which option a reply names", () => {
   expect(answerPicks("A 로 해", one)).toEqual({ 0: ["A"] });
   expect(answerPicks("B.", one)).toEqual({ 0: ["B"] });
   expect(answerPicks("이 표가 깨져", one)).toEqual({});
+});
+
+test("a reply to one question of two leaves the other open, and a later reply to it counts", () => {
+  // Codex on the 0.6.0 release PR: "Q1: A" folded the whole block and hid Q2's options.
+  const two = "Two choices.\n\n```board-question\n" + JSON.stringify({ questions: [
+    { id: "Q1", text: "Cache?", options: [{ key: "A", text: "Memory" }, { key: "B", text: "Disk" }] },
+    { id: "Q2", text: "Checks?", options: [{ key: "A", text: "Unit" }, { key: "B", text: "Lint" }] },
+  ] }) + "\n```";
+  const twoKey = messageKey(two.trim());
+  const twoBlock = chatQuestionItem(two, "complete")!.items[0].data.block;
+  const partial = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A")], twoKey);
+  expect(foldedAnswer(partial, twoBlock)).toEqual({ viaBoard: false, picks: { 0: ["A"] }, complete: false });
+  const both = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A"), said("user_message", "Something else"),
+    said("user_message", "Q2는 B로")], twoKey);
+  expect(foldedAnswer(both, twoBlock)).toEqual({ viaBoard: false, picks: { 0: ["A"], 1: ["B"] }, complete: true });
+  // A later message naming Q1 again does not replace the first answer.
+  const again = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A"), said("user_message", "Q1: B, Q2: A")], twoKey);
+  expect(foldedAnswer(again, twoBlock)?.picks).toEqual({ 0: ["A"], 1: ["A"] });
 });

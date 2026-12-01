@@ -92,14 +92,23 @@ export function questionAnswer(entries: readonly Entry[], key: string): ChatQues
   if (at < 0) return { state: "unknown" };
   const block = splitQuestionBlock(entries[at].item.text!.trim()).block;
   if (!block) return { state: "unknown" };
+  // Each question takes the first later message that names one of its options, so a reply to Q1 and a later reply to Q2
+  // both count (Codex on the 0.6.0 release PR: a partial reply folded the whole block and hid Q2's options).
+  const answered = new Set<number>();
+  const replies: string[] = [];
+  let viaBoard: boolean | undefined;
   for (const entry of entries.slice(at + 1)) {
     if (entry.item.type !== "user_message" || typeof entry.item.text !== "string") continue;
     const text = entry.item.text.trim();
     const reply = boardReply(text);
     const words = (reply ? reply.answer : text).trim();
-    if (Object.keys(answerPicks(words, block)).length) return { state: "answered", reply: words.slice(0, 4000), viaBoard: !!reply };
+    const named = Object.keys(answerPicks(words, block)).map(Number).filter(index => !answered.has(index));
+    if (!named.length) continue;
+    named.forEach(index => answered.add(index));
+    replies.push(words);
+    viaBoard ??= !!reply;
   }
-  return { state: "open" };
+  return replies.length ? { state: "answered", reply: replies.join("\n").slice(0, 4000), viaBoard: !!viaBoard } : { state: "open" };
 }
 
 export const chatQuestionState = defineRpc({
@@ -122,8 +131,11 @@ export function boardReplyItem(text: string) {
 
 // What a folded, answered question shows: where the answer came from and the options it chose. The answer's own words
 // are not repeated: they are the person's message right below. Without a chosen option it does not fold.
+// `complete` when every question with options has a choice; until then the unanswered ones stay open to choose from.
 export function foldedAnswer(state: ChatQuestionState, block: QuestionBlock) {
   if (state.state !== "answered") return null;
   const picks = answerPicks(state.reply, block);
-  return Object.keys(picks).length ? { viaBoard: state.viaBoard, picks } : null;
+  if (!Object.keys(picks).length) return null;
+  const complete = block.questions.every((question, index) => !question.options.length || !!picks[index]);
+  return { viaBoard: state.viaBoard, picks, complete };
 }
