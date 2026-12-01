@@ -34,14 +34,33 @@ export function messageKey(text: string) {
 
 // A reply the board sent for a card: its heading line, the board's context as JSON, a blank line, then the person's
 // words. Anything else is not one.
-export function boardReply(text: string): { heading: string; answer: string } | null {
+export function boardReply(text: string): { heading: string; answer: string; asked: string[] } | null {
   const found = /^\[Coordinator Board · ([^\]\n]*)\]\n(\{[^\n]*\})\n\n([\s\S]*)$/.exec(text);
   if (!found) return null;
+  let context: { action?: unknown; questions?: unknown };
   try {
-    const context = JSON.parse(found[2]);
+    context = JSON.parse(found[2]);
     if (!context || typeof context !== "object" || typeof context.action !== "string") return null;
   } catch { return null; }
-  return { heading: found[1], answer: found[3] };
+  return { heading: found[1], answer: found[3], asked: askedQuestions(context.questions, found[3]) };
+}
+
+const MAX_ASKED = 3;
+const ASKED_LENGTH = 160;
+
+// The questions a board reply answers, from the card information the board sent with it, so a reply to a question asked
+// long ago still says what it answers (2026-12-01). One cleaned line each; a question the answer already quotes (the
+// line a card choice writes) is not repeated. At most three, then a count.
+export function askedQuestions(questions: unknown, answer: string): string[] {
+  if (!Array.isArray(questions)) return [];
+  const lines: string[] = [];
+  for (const item of questions) {
+    const raw = item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string" ? (item as { text: string }).text : "";
+    const line = raw.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu, " ").replace(/\s+/g, " ").trim();
+    if (!line || answer.includes(line)) continue;
+    lines.push(line.length > ASKED_LENGTH ? line.slice(0, ASKED_LENGTH - 1) + "…" : line);
+  }
+  return lines.length > MAX_ASKED ? [...lines.slice(0, MAX_ASKED), "+" + (lines.length - MAX_ASKED)] : lines;
 }
 
 export const chatQuestionStateSchema = z.discriminatedUnion("state", [
@@ -119,13 +138,13 @@ export const chatQuestionState = defineRpc({
 
 // The board's own replies in a session's conversation show the person's words, not the board's context JSON.
 export const BOARD_REPLY_KIND = "board-reply-message";
-export const boardReplyMessageSchema = z.object({ heading: z.string(), answer: z.string(), text: z.string() });
+export const boardReplyMessageSchema = z.object({ heading: z.string(), answer: z.string(), text: z.string(), asked: z.array(z.string()).max(4) });
 export type BoardReplyMessage = z.infer<typeof boardReplyMessageSchema>;
 
 export function boardReplyItem(text: string) {
   const reply = boardReply(text);
   if (!reply) return undefined;
-  const data: BoardReplyMessage = { heading: reply.heading, answer: reply.answer, text };
+  const data: BoardReplyMessage = { heading: reply.heading, answer: reply.answer, text, asked: reply.asked };
   return { items: [{ type: "plugin" as const, kind: BOARD_REPLY_KIND, version: 1, data }] };
 }
 

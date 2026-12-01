@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BOARD_REPLY_KIND, boardReply, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, answerPicks, foldedAnswer, chatQuestionItem, chatQuestionSchema, messageKey, questionAnswer } from "../shared/chat-question";
+import { askedQuestions, BOARD_REPLY_KIND, boardReply, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, answerPicks, foldedAnswer, chatQuestionItem, chatQuestionSchema, messageKey, questionAnswer } from "../shared/chat-question";
 
 const block = "```board-question\n" + JSON.stringify({ questions: [
   { id: "Q1", text: "Where should the cache live?", options: [{ key: "A", text: "Memory", recommended: true }, { key: "B", text: "Disk" }] },
@@ -62,7 +62,7 @@ test("a question message is answered by the first message from the person after 
 });
 
 test("only the board's own reply shape is read as a board reply", () => {
-  expect(boardReply(reply)).toEqual({ heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory" });
+  expect(boardReply(reply)).toEqual({ heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", asked: [] });
   expect(boardReply("Just words")).toBeNull();
   expect(boardReply("[Coordinator Board · x]\n{not json}\n\nhi")).toBeNull();
   expect(boardReply("[Coordinator Board · x]\n{\"cardId\":\"c\"}\n\nhi")).toBeNull();
@@ -72,7 +72,7 @@ test("only the board's own reply shape is read as a board reply", () => {
 test("a board reply in the conversation shows the person's words and keeps the full message behind a toggle", () => {
   const item = boardReplyItem(reply)!.items[0];
   expect(item).toMatchObject({ type: "plugin", kind: BOARD_REPLY_KIND, version: 1,
-    data: { heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", text: reply } });
+    data: { heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", text: reply, asked: [] } });
   expect(boardReplyMessageSchema.safeParse(item.data).success).toBe(true);
   // A message the person typed is left as Paseo draws it.
   expect(boardReplyItem("Go with disk")).toBeUndefined();
@@ -129,4 +129,19 @@ test("a reply to one question of two leaves the other open, and a later reply to
   // A later message naming Q1 again does not replace the first answer.
   const again = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A"), said("user_message", "Q1: B, Q2: A")], twoKey);
   expect(foldedAnswer(again, twoBlock)?.picks).toEqual({ 0: ["A"], 1: ["A"] });
+});
+
+test("a board reply says which question it answers, unless the answer already quotes it", () => {
+  // 2026-12-01: a reply to a question asked long ago ("Q1은 A로 진행해 주세요.") did not say what it answered.
+  const context = { cardId: "c", action: "reply", questions: [{ id: "Q1", text: "Q1 · Where should\nthe cache live?" }] };
+  const bare = "[Coordinator Board · app · Cache]\n" + JSON.stringify(context) + "\n\nQ1은 A로 진행해 주세요.";
+  expect(boardReplyItem(bare)!.items[0].data.asked).toEqual(["Q1 · Where should the cache live?"]);
+  // A chosen line already carries the question.
+  expect(boardReplyItem(reply.replace('"questions":[]', JSON.stringify({ questions: context.questions }).slice(1, -1)))!.items[0].data.asked).toEqual([]);
+  // Long ones are cut, control characters dropped, more than three counted.
+  expect(askedQuestions([{ text: "x".repeat(300) }], "")[0]).toHaveLength(160);
+  expect(askedQuestions([{ text: "a\u202eb" }], "")).toEqual(["a b"]);
+  expect(askedQuestions([1, 2, 3, 4, 5].map(n => ({ text: "Q" + n })), "")).toEqual(["Q1", "Q2", "Q3", "+2"]);
+  expect(askedQuestions("nope", "")).toEqual([]);
+  expect(boardReplyMessageSchema.safeParse(boardReplyItem(bare)!.items[0].data).success).toBe(true);
 });
