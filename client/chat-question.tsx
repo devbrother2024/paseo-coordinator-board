@@ -3,7 +3,7 @@ import { useAgent, useComposers, useRpc } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { applyBlockChoice, blockPicks, blockQuestionLabel } from "../shared/question-block";
-import { chatQuestionState, foldedAnswer, type BoardReplyMessage, type ChatQuestion, type ChatQuestionState } from "../shared/chat-question";
+import { chatCardView, chatQuestionState, type BoardReplyMessage, type ChatQuestion, type ChatQuestionState } from "../shared/chat-question";
 import { withRequest } from "./card-input";
 import { Button } from "./controls";
 import { HistoryMarkdown } from "./history-markdown";
@@ -25,16 +25,18 @@ function Body({ agentId, item, theme }: Props) {
   const readState = useRpc(chatQuestionState);
   const activity = useAgent(agentId, agent => agent.status);
   const [answer, setAnswer] = useState<ChatQuestionState>({ state: "unknown" });
-  const [reopened, setReopened] = useState(false);
+  // The answer the person reopened the options for. A later answer (another question answered) folds again.
+  const [reopened, setReopened] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     void readState({ sessionId: agentId, key: item.data.key }).then(next => { if (active) setAnswer(next); }).catch(() => {});
     return () => { active = false; };
   }, [readState, agentId, item.data.key, activity]);
-  const answered = foldedAnswer(answer, block);
-  const folded = !!answered && !reopened;
-  // An answered question shows what was sent; an open one shows what the input holds.
-  const picks = folded ? answered.picks : composer ? blockPicks(prompt, block) : {};
+  const typed = composer ? blockPicks(prompt, block) : {};
+  // The whole block folds once every question has a choice. Until then each answered question folds on its own and the
+  // others stay open to choose from.
+  const { seen, answered, folded, done: doneList, picks } = chatCardView(answer, block, typed, reopened);
+  const done = (index: number) => doneList[index];
   const fill = (next: string) => {
     if (!composer) return;
     // Paseo writes into the input on screen only while that input is live; otherwise the text goes to the saved draft
@@ -47,15 +49,17 @@ function Body({ agentId, item, theme }: Props) {
     {!!text && <HistoryMarkdown theme={theme} source={text} />}
     <View style={{ gap: 10, padding: 12, borderWidth: 1, borderRadius: 10, borderColor: c.border, backgroundColor: c.surface1 }}>
       {answered && <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-        {answered.viaBoard ? t("보드에서 답함", "Answered from the board") : t("답함", "Answered")}
+        {!answered.complete ? t("일부 답함", "Partly answered")
+          : answered.viaBoard ? t("보드에서 답함", "Answered from the board") : t("답함", "Answered")}
       </Text>}
       {block.questions.map((question, index) => {
         const label = blockQuestionLabel(question);
         // Folded, a question shows only the options the answer chose.
-        const shown = folded ? question.options.filter(option => picks[index]?.includes(option.key)) : question.options;
+        const closed = done(index);
+        const shown = closed ? question.options.filter(option => picks[index]?.includes(option.key)) : question.options;
         return <View key={index} style={{ gap: 6 }}>
           <HistoryMarkdown theme={theme} source={label} heading />
-          {!folded && !!question.options.length && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+          {!closed && !!question.options.length && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
             {question.multi ? t("여러 개 선택", "Choose any that apply") : t("하나 선택", "Choose one")}
           </Text>}
           {shown.map(option => {
@@ -63,23 +67,23 @@ function Body({ agentId, item, theme }: Props) {
             const title = option.key + " · " + option.text;
             return <Pressable key={option.key} accessibilityRole={question.multi ? "checkbox" : "radio"}
               accessibilityLabel={label + " · " + title} accessibilityState={{ checked, disabled: !composer }} aria-checked={checked}
-              disabled={!composer || folded} onPress={() => fill(applyBlockChoice(prompt, block, index, option.key))}
+              disabled={!composer || closed} onPress={() => fill(applyBlockChoice(prompt, block, index, option.key))}
               style={{ gap: 4, padding: 8, borderWidth: 1, borderRadius: 7, borderColor: checked ? c.accent : c.border, backgroundColor: checked ? c.surface2 : c.surface0 }}>
               <Text style={{ color: c.foreground, fontWeight: checked ? "700" : "500" }}>
                 {checked ? "✓ " : ""}{title}{option.recommended ? " · " + t("추천", "Recommended") : ""}
               </Text>
-              {!folded && ([[t("고르면", "Outcome"), option.does], [t("장점", "Benefits"), option.pros], [t("대가", "Trade-offs"), option.cons]] as const)
+              {!closed && ([[t("고르면", "Outcome"), option.does], [t("장점", "Benefits"), option.pros], [t("대가", "Trade-offs"), option.cons]] as const)
                 .map(([name, detail]) => detail ? <Text key={name} style={{ color: c.foregroundMuted, fontSize: 12 }}>{name} · {detail}</Text> : null)}
             </Pressable>;
           })}
         </View>;
       })}
-      {folded && <View style={{ gap: 6 }}>
+      {!!answered && <View style={{ gap: 6 }}>
         <View style={{ flexDirection: "row" }}>
-          <Button theme={theme} label={t("선택지 다시 보기", "Show the options")} onPress={() => setReopened(true)} />
+          <Button theme={theme} label={t("선택지 다시 보기", "Show the options")} onPress={() => setReopened(seen)} />
         </View>
       </View>}
-      {!folded && Object.keys(picks).length > 0 && <Text accessibilityLiveRegion="polite" style={{ color: c.statusWarning, fontSize: 12 }}>
+      {Object.keys(typed).some(index => !done(Number(index))) && <Text accessibilityLiveRegion="polite" style={{ color: c.statusWarning, fontSize: 12 }}>
         {t("입력창에 넣었습니다. 아직 보내지 않았습니다. 입력창에서 보내야 세션에 전달됩니다.",
           "Written into the input, not sent yet. Send it from the input to reach the session.")}
       </Text>}
@@ -111,6 +115,13 @@ function ReplyBody({ item, theme }: PluginTimelineItemProps<BoardReplyMessage>) 
   const c = theme.colors;
   return <View style={{ alignSelf: "flex-end", maxWidth: "95%", padding: 12, gap: 6, borderRadius: 12, backgroundColor: c.surface2 }}>
     <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("보드에서 보낸 답", "Sent from the board")}{item.data.heading ? " · " + item.data.heading : ""}</Text>
+    {/* What the reply answers, so a reply to an old question still reads on its own. */}
+    {!raw && item.data.asked.length > 0 && <View style={{ gap: 2, paddingLeft: 8, borderLeftWidth: 2, borderColor: c.border }}>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t("답한 질문", "Answering")}</Text>
+      {item.data.asked.map((line, index) => <Text key={index} selectable style={{ color: c.foregroundMuted, fontSize: 13 }}>
+        {/^\+\d+$/.test(line) ? t(`외 ${line.slice(1)}개`, `${line.slice(1)} more`) : line}
+      </Text>)}
+    </View>}
     <Text selectable style={{ color: c.foreground, lineHeight: 21 }}>{raw ? item.data.text : item.data.answer}</Text>
     <Pressable accessibilityRole="button" onPress={() => setRaw(v => !v)}>
       <Text style={{ color: c.foregroundMuted, fontSize: 12, textDecorationLine: "underline" }}>{raw ? t("답만 보기", "Show the answer only") : t("보낸 원문 보기", "Show the full message")}</Text>

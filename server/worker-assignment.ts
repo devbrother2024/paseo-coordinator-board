@@ -138,6 +138,14 @@ export class WorkerAssignment {
       beforeCreate: async () => {
         await verifyOtherHosts(paseo, registered, undefined, sessionId);
         checkScope(ownerScope());
+        // An older call without placement fields still obeys this host's assignment switch and session limit.
+        const id = registered[0]?.id ?? localServerId(paseo, coordinator);
+        const policy = registered[0] ? { enabled: registered[0].enabled, limit: registered[0].limit } : localPolicy(ownerScope(), id);
+        if (policy?.enabled === false) throw new PlacementError("host-offline");
+        if (policy?.limit != null && !(await paseo.agents.ref(sessionId).refresh().catch(() => null))?.agent) {
+          const running = await countActiveSessions(paseo).catch(() => { throw new PlacementError("load-unavailable"); });
+          if (running >= policy.limit) throw new PlacementError("at-capacity");
+        }
       },
     };
 
