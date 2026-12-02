@@ -3,7 +3,7 @@ import { useAgent, useComposers, useRpc } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { applyBlockChoice, blockPicks, blockQuestionLabel } from "../shared/question-block";
-import { chatQuestionState, foldedAnswer, type BoardReplyMessage, type ChatQuestion, type ChatQuestionState } from "../shared/chat-question";
+import { chatCardView, chatQuestionState, type BoardReplyMessage, type ChatQuestion, type ChatQuestionState } from "../shared/chat-question";
 import { withRequest } from "./card-input";
 import { Button } from "./controls";
 import { HistoryMarkdown } from "./history-markdown";
@@ -25,21 +25,18 @@ function Body({ agentId, item, theme }: Props) {
   const readState = useRpc(chatQuestionState);
   const activity = useAgent(agentId, agent => agent.status);
   const [answer, setAnswer] = useState<ChatQuestionState>({ state: "unknown" });
-  const [reopened, setReopened] = useState(false);
+  // The answer the person reopened the options for. A later answer (another question answered) folds again.
+  const [reopened, setReopened] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     void readState({ sessionId: agentId, key: item.data.key }).then(next => { if (active) setAnswer(next); }).catch(() => {});
     return () => { active = false; };
   }, [readState, agentId, item.data.key, activity]);
-  const answered = reopened ? null : foldedAnswer(answer, block);
+  const typed = composer ? blockPicks(prompt, block) : {};
   // The whole block folds once every question has a choice. Until then each answered question folds on its own and the
   // others stay open to choose from.
-  const folded = !!answered?.complete;
-  const typed = composer ? blockPicks(prompt, block) : {};
-  const done = (index: number) => !!answered?.picks[index];
-  // An answered question shows what was sent; an open one shows what the input holds.
-  const picks: Record<number, string[]> = Object.fromEntries(block.questions.map((_, index) =>
-    [index, done(index) ? answered!.picks[index] : typed[index]]).filter(([, keys]) => keys));
+  const { seen, answered, folded, done: doneList, picks } = chatCardView(answer, block, typed, reopened);
+  const done = (index: number) => doneList[index];
   const fill = (next: string) => {
     if (!composer) return;
     // Paseo writes into the input on screen only while that input is live; otherwise the text goes to the saved draft
@@ -83,7 +80,7 @@ function Body({ agentId, item, theme }: Props) {
       })}
       {!!answered && <View style={{ gap: 6 }}>
         <View style={{ flexDirection: "row" }}>
-          <Button theme={theme} label={t("선택지 다시 보기", "Show the options")} onPress={() => setReopened(true)} />
+          <Button theme={theme} label={t("선택지 다시 보기", "Show the options")} onPress={() => setReopened(seen)} />
         </View>
       </View>}
       {Object.keys(typed).some(index => !done(Number(index))) && <Text accessibilityLiveRegion="polite" style={{ color: c.statusWarning, fontSize: 12 }}>

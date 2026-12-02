@@ -65,7 +65,9 @@ export function askedQuestions(questions: unknown, answer: string): string[] {
 
 export const chatQuestionStateSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("open") }),
-  z.object({ state: z.literal("answered"), reply: z.string().max(4000), viaBoard: z.boolean() }),
+  z.object({ state: z.literal("answered"), reply: z.string().max(4000), viaBoard: z.boolean(),
+    // The options each question took from the first message that named it, keyed by question index.
+    picks: z.record(z.string().regex(/^\d{1,3}$/), z.array(z.string().max(16)).max(8)) }),
   z.object({ state: z.literal("unknown") }),
 ]);
 export type ChatQuestionState = z.infer<typeof chatQuestionStateSchema>;
@@ -113,7 +115,7 @@ export function questionAnswer(entries: readonly Entry[], key: string): ChatQues
   if (!block) return { state: "unknown" };
   // Each question takes the first later message that names one of its options, so a reply to Q1 and a later reply to Q2
   // both count (Codex on the 0.6.0 release PR: a partial reply folded the whole block and hid Q2's options).
-  const answered = new Set<number>();
+  const picks: Record<string, string[]> = {};
   const replies: string[] = [];
   let viaBoard: boolean | undefined;
   for (const entry of entries.slice(at + 1)) {
@@ -121,13 +123,15 @@ export function questionAnswer(entries: readonly Entry[], key: string): ChatQues
     const text = entry.item.text.trim();
     const reply = boardReply(text);
     const words = (reply ? reply.answer : text).trim();
-    const named = Object.keys(answerPicks(words, block)).map(Number).filter(index => !answered.has(index));
+    // Picks are read from each message on its own and kept per question, so a later message (a board choice line, say)
+    // never replaces the first answer to a question (Bugbot on #84).
+    const named = Object.entries(answerPicks(words, block)).filter(([index]) => !picks[index]);
     if (!named.length) continue;
-    named.forEach(index => answered.add(index));
+    for (const [index, keys] of named) picks[index] = keys;
     replies.push(words);
     viaBoard ??= !!reply;
   }
-  return replies.length ? { state: "answered", reply: replies.join("\n").slice(0, 4000), viaBoard: !!viaBoard } : { state: "open" };
+  return replies.length ? { state: "answered", reply: replies.join("\n").slice(0, 4000), viaBoard: !!viaBoard, picks } : { state: "open" };
 }
 
 export const chatQuestionState = defineRpc({
@@ -153,8 +157,29 @@ export function boardReplyItem(text: string) {
 // `complete` when every question with options has a choice; until then the unanswered ones stay open to choose from.
 export function foldedAnswer(state: ChatQuestionState, block: QuestionBlock) {
   if (state.state !== "answered") return null;
-  const picks = answerPicks(state.reply, block);
+  const picks: Record<number, string[]> = {};
+  for (const [index, keys] of Object.entries(state.picks)) {
+    const question = block.questions[Number(index)];
+    const known = keys.filter(key => question?.options.some(option => option.key === key));
+    if (known.length) picks[Number(index)] = known;
+  }
   if (!Object.keys(picks).length) return null;
   const complete = block.questions.every((question, index) => !question.options.length || !!picks[index]);
   return { viaBoard: state.viaBoard, picks, complete };
+}
+
+// What the conversation's question card shows. `reopened` is the answer (`seen`) the person pressed Show the options
+// for: that answer stays open, but a later one (another question answered) folds again (Bugbot on #84). An answered
+// question shows what was sent and folds; an open one shows what the input holds, or what was sent when reopened.
+export function chatCardView(state: ChatQuestionState, block: QuestionBlock, typed: Record<number, string[]>, reopened: string | null) {
+  const seen = state.state === "answered" ? JSON.stringify(state.picks) : "";
+  const sent = foldedAnswer(state, block);
+  const answered = reopened === seen ? null : sent;
+  const done = block.questions.map((_, index) => !!answered?.picks[index]);
+  const picks: Record<number, string[]> = {};
+  block.questions.forEach((_, index) => {
+    const keys = done[index] ? answered!.picks[index] : typed[index] ?? sent?.picks[index];
+    if (keys) picks[index] = keys;
+  });
+  return { seen, answered, folded: !!answered?.complete, done, picks };
 }

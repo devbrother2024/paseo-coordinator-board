@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { askedQuestions, BOARD_REPLY_KIND, boardReply, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, answerPicks, foldedAnswer, chatQuestionItem, chatQuestionSchema, messageKey, questionAnswer } from "../shared/chat-question";
+import { askedQuestions, chatCardView, chatQuestionStateSchema, BOARD_REPLY_KIND, boardReply, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, answerPicks, foldedAnswer, chatQuestionItem, chatQuestionSchema, messageKey, questionAnswer } from "../shared/chat-question";
 
 const block = "```board-question\n" + JSON.stringify({ questions: [
   { id: "Q1", text: "Where should the cache live?", options: [{ key: "A", text: "Memory", recommended: true }, { key: "B", text: "Disk" }] },
@@ -39,12 +39,12 @@ test("a question message is answered by the first message from the person after 
   expect(questionAnswer([said("assistant_message", asked), { item: { type: "tool_call" } }], key)).toEqual({ state: "open" });
   // A board reply: the person's words without the board's heading and context.
   expect(questionAnswer([said("assistant_message", asked), said("reasoning", "x"), said("user_message", reply)], key))
-    .toEqual({ state: "answered", reply: "Q1 · Where should the cache live?: A · Memory", viaBoard: true });
+    .toEqual({ state: "answered", reply: "Q1 · Where should the cache live?: A · Memory", viaBoard: true, picks: { 0: ["A"] } });
   // A message typed in the session answers it only when it names an option.
   expect(questionAnswer([said("assistant_message", asked), said("user_message", "Q1은 B로 해 주세요")], key))
-    .toEqual({ state: "answered", reply: "Q1은 B로 해 주세요", viaBoard: false });
+    .toEqual({ state: "answered", reply: "Q1은 B로 해 주세요", viaBoard: false, picks: { 0: ["B"] } });
   expect(questionAnswer([said("assistant_message", asked), said("user_message", "B로 해")], key))
-    .toEqual({ state: "answered", reply: "B로 해", viaBoard: false });
+    .toEqual({ state: "answered", reply: "B로 해", viaBoard: false, picks: { 0: ["B"] } });
   // 2026-11-26: a later request about something else is not an answer; the question stays open.
   const other = "And the second table on the board breaks. Let's check that too.";
   expect(questionAnswer([said("assistant_message", asked), said("user_message", other)], key)).toEqual({ state: "open" });
@@ -54,7 +54,7 @@ test("a question message is answered by the first message from the person after 
   expect(questionAnswer([said("assistant_message", asked), said("user_message", asking)], key)).toEqual({ state: "open" });
   // A follow-up first, the answer later: the answer is the later one.
   expect(questionAnswer([said("assistant_message", asked), said("user_message", other), said("user_message", "Q1: A")], key))
-    .toEqual({ state: "answered", reply: "Q1: A", viaBoard: false });
+    .toEqual({ state: "answered", reply: "Q1: A", viaBoard: false, picks: { 0: ["A"] } });
   // The same question asked again later is the one that counts.
   expect(questionAnswer([said("assistant_message", asked), said("user_message", "Hm"), said("assistant_message", asked)], key)).toEqual({ state: "open" });
   // Out of the record read, it is not called answered.
@@ -80,12 +80,14 @@ test("a board reply in the conversation shows the person's words and keeps the f
 
 test("a folded question shows the chosen options, never the answer's own words, and folds only on a choice", () => {
   const question = chatQuestionItem(asked, "complete")!.items[0].data.block;
-  expect(foldedAnswer({ state: "answered", reply: "Q1 · Where should the cache live?: A · Memory", viaBoard: true }, question))
+  expect(foldedAnswer({ state: "answered", reply: "Q1 · Where should the cache live?: A · Memory", viaBoard: true, picks: { 0: ["A"] } }, question))
     .toEqual({ viaBoard: true, picks: { 0: ["A"] }, complete: true });
-  expect(foldedAnswer({ state: "answered", reply: "Q1은 B로", viaBoard: false }, question)).toEqual({ viaBoard: false, picks: { 0: ["B"] }, complete: true });
+  expect(foldedAnswer({ state: "answered", reply: "Q1은 B로", viaBoard: false, picks: { 0: ["B"] } }, question)).toEqual({ viaBoard: false, picks: { 0: ["B"] }, complete: true });
   // A pasted clipboard or a follow-up question chooses nothing: the question does not fold.
   const pasted = JSON.stringify({ type: "excalidraw/clipboard", elements: [{ text: "x".repeat(500) }] }) + "\nWhich computer was it?";
-  expect(foldedAnswer({ state: "answered", reply: pasted, viaBoard: false }, question)).toBeNull();
+  expect(foldedAnswer({ state: "answered", reply: pasted, viaBoard: false, picks: {} }, question)).toBeNull();
+  // Keys the block does not have are dropped.
+  expect(foldedAnswer({ state: "answered", reply: "x", viaBoard: false, picks: { 0: ["Z"], 7: ["A"] } }, question)).toBeNull();
   expect(foldedAnswer({ state: "open" }, question)).toBeNull();
   expect(foldedAnswer({ state: "unknown" }, question)).toBeNull();
 });
@@ -144,4 +146,29 @@ test("a board reply says which question it answers, unless the answer already qu
   expect(askedQuestions([1, 2, 3, 4, 5].map(n => ({ text: "Q" + n })), "")).toEqual(["Q1", "Q2", "Q3", "+2"]);
   expect(askedQuestions("nope", "")).toEqual([]);
   expect(boardReplyMessageSchema.safeParse(boardReplyItem(bare)!.items[0].data).success).toBe(true);
+});
+
+test("a later reply never replaces a question's first answer, and reopening lasts only until the next answer", () => {
+  const two = "Two choices.\n\n```board-question\n" + JSON.stringify({ questions: [
+    { id: "Q1", text: "Cache?", options: [{ key: "A", text: "Memory" }, { key: "B", text: "Disk" }] },
+    { id: "Q2", text: "Checks?", options: [{ key: "A", text: "Unit" }, { key: "B", text: "Lint" }] },
+  ] }) + "\n```";
+  const key = messageKey(two.trim());
+  const block = chatQuestionItem(two, "complete")!.items[0].data.block;
+  // Bugbot on #84: a later board choice line for Q1 outranked the earlier "Q1: A".
+  const boardLine = "[Coordinator Board · app · Two]\n" + JSON.stringify({ cardId: "c", action: "reply", questions: [] }) +
+    "\n\nQ1 · Cache?: B · Disk\nQ2 · Checks?: B · Lint";
+  const state = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A"), said("user_message", boardLine)], key);
+  expect(chatQuestionStateSchema.safeParse(state).success).toBe(true);
+  expect(foldedAnswer(state, block)?.picks).toEqual({ 0: ["A"], 1: ["B"] });
+  // Bugbot on #84: after Show the options, a later answer to the other question folds again.
+  const partial = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A")], key);
+  const first = chatCardView(partial, block, {}, null);
+  expect(first).toMatchObject({ folded: false, done: [true, false], picks: { 0: ["A"] } });
+  const reopened = chatCardView(partial, block, {}, first.seen);
+  expect(reopened).toMatchObject({ answered: null, done: [false, false], picks: { 0: ["A"] } });
+  const later = questionAnswer([said("assistant_message", two), said("user_message", "Q1: A"), said("user_message", "Q2: B")], key);
+  expect(chatCardView(later, block, {}, first.seen)).toMatchObject({ folded: true, done: [true, true], picks: { 0: ["A"], 1: ["B"] } });
+  // What the input holds shows for an open question.
+  expect(chatCardView(partial, block, { 1: ["A"] }, null).picks).toEqual({ 0: ["A"], 1: ["A"] });
 });
