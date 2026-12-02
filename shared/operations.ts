@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { accountUsage } from "./usage-routing";
 import { workImages } from "./work-images";
+import { placementFields, type TaskPlatform } from "./host-assignment";
 export { WORK_IMAGE_MIME_TYPES, MAX_WORK_IMAGES, MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, type WorkImage } from "./work-images";
 import { catalogModelSchema, providerEntrySchema, workerModeProvider, gradeSchema, routeChoiceSchema, routePolicySchema } from "./dispatch";
 
@@ -47,9 +48,27 @@ export const setupCoordinator = defineRpc({
     expectedCoordinator: z.string().nullable(),
     expectedRoute: routeChoiceSchema,
     expectedModeId: z.string().min(1).optional(),
+    language: z.enum(["ko", "en"]).optional(),
+    // Present when the person picked expectedRoute themselves: for this replacement only, or also as the next default.
+    selection: z.enum(["once", "default"]).optional(),
   }),
-  output: z.object({ sessionId: z.string(), workspaceId: z.string().nullable(), reused: z.boolean(), pinFailed: z.boolean().optional() }),
+  output: z.object({ sessionId: z.string(), workspaceId: z.string().nullable(), reused: z.boolean(), pinFailed: z.boolean().optional(),
+    defaultSaved: z.boolean().optional() }),
 });
+// The coordinator a board replacement retired. The board never archives it on its own; Settings offers a button.
+export const retiredCoordinatorState = defineRpc({
+  name: "board.retired-coordinator",
+  input: z.strictObject({}),
+  output: z.object({
+    retired: z.object({ id: z.string(), archivable: z.boolean(), reason: z.enum(["running", "waiting"]).optional() }).nullable(),
+  }),
+});
+export const archiveRetiredCoordinator = defineRpc({
+  name: "board.archive-retired-coordinator",
+  input: z.strictObject({ sessionId: z.string().min(1).max(256) }),
+  output: z.object({ ok: z.boolean() }),
+});
+export type RetiredCoordinator = NonNullable<z.output<typeof retiredCoordinatorState.output>["retired"]>;
 export const coordinatorPinSettings = defineRpc({
   name: "board.coordinator-pin-settings",
   input: z.strictObject({}),
@@ -81,7 +100,12 @@ export const requestWork = defineRpc({
     ...messageFields,
     text: z.string().trim().max(24000),
     images: workImages.optional(),
+    ...placementFields,
   }).refine(({text, images}) => !!text || !!images?.length, "Provide text or a photo."),
   output: z.object({ ok: z.boolean() }),
 });
+
+export function workPlacementText(platform?: TaskPlatform, host?: string) {
+  return [platform && `platform: ${platform}`, host && `host: ${JSON.stringify(host)}`].filter(Boolean).join("\n");
+}
 export type Operations = z.output<typeof operationState.output>;

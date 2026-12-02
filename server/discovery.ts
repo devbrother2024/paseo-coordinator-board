@@ -1,3 +1,4 @@
+import { steerProvider, supportsSteer } from "../shared/busy-delivery";
 import { createHash } from "node:crypto";
 import { readPages } from "../shared/pages";
 export { readPages } from "../shared/pages";
@@ -12,24 +13,29 @@ type Entry = AgentPage["entries"][number];
 type WorkspacePage = Awaited<ReturnType<Sdk["workspaces"]["list"]>>;
 type Workspace = WorkspacePage["entries"][number];
 
-// Only foreground coordinators with native mid-turn input can accept another
-// card immediately. Other providers and ordinary workers wait for idle.
-export function canReceiveBoardInput(agent:Pick<Entry["agent"],"status"|"activeTurn"|"pendingPermissions"|"attentionReason"|"provider">, coordinator:boolean) {
+// Callers opt in to active-turn delivery only for operations that permit it.
+export function canReceiveBoardInput(agent:Pick<Entry["agent"],"status"|"activeTurn"|"pendingPermissions"|"attentionReason"|"provider"> & {persistence?:Entry["agent"]["persistence"]}, allowActive:boolean) {
   if (agent.pendingPermissions.length || agent.attentionReason==="permission" || agent.attentionReason==="error") return false;
   if (agent.status==="idle" && !agent.activeTurn) return true;
-  return coordinator && agent.status==="running" && !!agent.activeTurn && (agent.provider==="claude" || agent.provider==="codex");
+  return allowActive && agent.status==="running" && !!agent.activeTurn && supportsSteer(steerProvider(agent));
 }
 
 export function permissionVersion(agent: Entry["agent"]) {
-  const requests = agent.pendingPermissions.map(p => [p.id, p.title, p.name, p.description]);
+  const requests = agent.pendingPermissions.map(p => [p.id, p.title, p.name, p.description, p.kind,
+    p.detail?.type === "shell" ? [p.detail.command, p.detail.cwd] : p.input?.command,
+    p.detail && "filePath" in p.detail ? p.detail.filePath : p.input?.file_path ?? p.input?.path]);
   if (!requests.length && (agent.attentionReason !== "permission" || !agent.updatedAt)) return undefined;
   return createHash("sha256").update(JSON.stringify(requests.length ? requests : agent.updatedAt)).digest("hex");
 }
 
-function observedState(agent: Entry["agent"]): Pick<SessionRow, "lane" | "detail" | "nativePending"> {
+function observedState(agent: Entry["agent"], includeToolTitles: boolean): Pick<SessionRow, "lane" | "detail" | "nativePending"> {
   const pending = agent.pendingPermissions.length;
   if (pending) {
-    const labels = agent.pendingPermissions.map(p => p.title || p.name).filter(Boolean);
+    // Providers may put the full command in a tool request's title. The card reads the
+    // request itself to show the summary and keeps the original out of the headline.
+    const labels = agent.pendingPermissions.filter(p => includeToolTitles || p.kind !== "tool")
+      .map(p => (p.title?.trim() || p.name || "").replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ").replace(/\s+/g, " ").trim())
+      .filter(Boolean);
     const detail = [`응답을 기다리는 요청 ${pending}건`, ...labels].join(" · ").slice(0, 2000);
     return { lane: "human", nativePending: true, detail };
   }
@@ -50,6 +56,32 @@ function observedState(agent: Entry["agent"]): Pick<SessionRow, "lane" | "detail
   return { lane: "unknown", detail: "세션 상태 미확인" };
 }
 
+export function sessionRow(agent: Entry["agent"], project: Entry["project"] | null, workspace?: Workspace, { includeToolTitles = false } = {}): SessionRow {
+  const work = workspace && !workspace.internal ? workspacePull(workspace) : undefined;
+  const permission = permissionVersion(agent);
+  const state = observedState(agent, includeToolTitles);
+  const waitingSince = state.lane === "review" ? agent.attentionTimestamp || agent.updatedAt
+    : state.lane === "idle" ? agent.updatedAt : undefined;
+  return {
+    ...(work ? { workspacePull: work } : {}),
+    id: agent.id,
+    title: agent.title?.trim() || `세션 ${agent.id.slice(0, 8)}`,
+    projectId: workspace?.projectId || project?.projectKey || "unassigned",
+    projectTitle: workspace?.projectCustomName?.trim() || workspace?.projectDisplayName || project?.projectName || "프로젝트 미확인",
+    workspaceTitle: workspace?.title?.trim() || workspace?.name || project?.workspaceName || "워크스페이스 미확인",
+    provider: agent.provider?.trim() || null,
+    // The implementation a profile runs on, when it differs from the provider name (for replies during a turn).
+    ...(steerProvider(agent) && steerProvider(agent) !== (agent.provider?.trim() || null) ? { runtime: steerProvider(agent)! } : {}),
+    model: agent.model?.trim() || null,
+    ...(agent.metadata?.[reportingKey] === true ? { reporting: true } : {}),
+    status: agent.status, activityAt: agent.updatedAt,
+    ...state,
+    ...(waitingSince ? { waitingSince } : {}),
+    ...(agent.attentionReason === "permission" && agent.attentionTimestamp ? {decisionRequestedAt:agent.attentionTimestamp} : {}),
+    ...(permission ? { permissionVersion: permission } : {}),
+  };
+}
+
 export async function discoverSessions(paseo: Pick<Sdk, "agents" | "workspaces">): Promise<SessionRow[]> {
   const [entries, workspaces] = await Promise.all([
     readPages<Entry>((page) => paseo.agents.list({
@@ -68,23 +100,7 @@ export async function discoverSessions(paseo: Pick<Sdk, "agents" | "workspaces">
       rows.delete(agent.id);
       continue;
     }
-    const work = workspace && !workspace.internal ? workspacePull(workspace) : undefined;
-    const permission = permissionVersion(agent);
-    rows.set(agent.id, {
-      ...(work ? { workspacePull: work } : {}),
-      id: agent.id,
-      title: agent.title?.trim() || `세션 ${agent.id.slice(0, 8)}`,
-      projectId: workspace?.projectId || project.projectKey || "unassigned",
-      projectTitle: workspace?.projectCustomName?.trim() || workspace?.projectDisplayName || project.projectName || "프로젝트 미확인",
-      workspaceTitle: workspace?.title?.trim() || workspace?.name || project.workspaceName || "워크스페이스 미확인",
-      provider: agent.provider?.trim() || null,
-      model: agent.model?.trim() || null,
-      ...(agent.metadata?.[reportingKey] === true ? { reporting: true } : {}),
-      status: agent.status, activityAt: agent.updatedAt,
-      ...observedState(agent),
-      ...(agent.attentionReason === "permission" && agent.attentionTimestamp ? {decisionRequestedAt:agent.attentionTimestamp} : {}),
-      ...(permission ? { permissionVersion: permission } : {}),
-    });
+    rows.set(agent.id, sessionRow(agent, project, workspace));
   }
   return [...rows.values()];
 }

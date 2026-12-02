@@ -11,6 +11,7 @@ import {sendDecision} from "../shared/decision-actions";
 import {askClarification,clarificationKey,trackedClarificationCard, type ClarificationCard} from "../shared/clarifications";
 
 const roots:string[]=[];
+const isJudgmentNotice=(text:string)=>text.startsWith("[Coordinator Board · 판단 필요 / Judgment needed]");
 afterEach(()=>{for(const root of roots.splice(0)) rmSync(root,{recursive:true,force:true});});
 
 async function fixture(matchedQuestion?: string) {
@@ -29,7 +30,10 @@ async function fixture(matchedQuestion?: string) {
   let loseAck=false;
   const append=(id:string,item:unknown)=>{timelines.get(id)!.push(item);stamp.set(id,stamp.get(id)!+1);};
   const running = new Set<string>();
-  const actor=(id:string)=>({id,title:"Studio "+id,status:running.has(id)?"running":"idle",updatedAt:String(stamp.get(id)),workspaceId:"space",pendingPermissions:[]});
+  // Sessions working on a turn a reply could join (a provider that takes replies during a turn).
+  const steering = new Set<string>();
+  const actor=(id:string)=>({id,title:"Studio "+id,status:running.has(id)||steering.has(id)?"running":"idle",updatedAt:String(stamp.get(id)),workspaceId:"space",pendingPermissions:[],
+    ...(steering.has(id)?{activeTurn:{id:"turn"},provider:"claude"}:{})});
   const page=entries=>({entries,pageInfo:{hasMore:false,nextCursor:null}});
   const sdk={
     projects:{list:async()=>({projects:[{projectId:"studio",projectDisplayName:"Studio",projectRootPath:""}]})},
@@ -58,7 +62,7 @@ async function fixture(matchedQuestion?: string) {
     timelines.get(id)!.at(-1).text = text;
     stamp.set(id, stamp.get(id)! + 1);
   }
-  return {snapshot,replaceReceivedText,running,scopePath:join(data,"scope.json"),photo:input=>rpc(readSessionPhoto,input),answer:input=>rpc(sendDecision,input),ask:(input)=>rpc(askClarification,input),sent,append,loseAck:(value:boolean)=>{loseAck=value;},restart:()=>{rpc=load();}};
+  return {snapshot,replaceReceivedText,running,steering,scopePath:join(data,"scope.json"),photo:input=>rpc(readSessionPhoto,input),answer:input=>rpc(sendDecision,input),ask:(input)=>rpc(askClarification,input),sent,append,loseAck:(value:boolean)=>{loseAck=value;},restart:()=>{rpc=load();}};
 }
 
 test("clarifications for two Q3s route, persist, and surface on their original open cards through public RPCs",async()=>{
@@ -132,7 +136,9 @@ test("an explanation in the source session keeps the original choice answerable 
   await expect(answer("writer")).rejects.toThrow();
   const final=await answer("editor");
   expect(final.recipientId).toBe("editor");
-  expect(f.sent.map(m=>m.id)).toEqual(["editor","writer","editor"]);
+  // The coordinator also hears which questions to judge (the person wrote something else to the writer).
+  expect(f.sent.filter(m=>!isJudgmentNotice(m.text)).map(m=>m.id)).toEqual(["editor","writer","editor"]);
+  expect(f.sent.filter(m=>isJudgmentNotice(m.text)).every(m=>m.id==="coordinator")).toBe(true);
   expect((await f.snapshot()).replyHistory?.some(r=>r.answer==="Use 0.10 seconds.")).toBe(true);
 });
 
@@ -168,8 +174,8 @@ test("a clarification on a tracked card with inline native controls keeps the th
   const result=await f.answer({projectId:"studio",sessionId:"editor",recipientId:"editor",version:original.version,
     action:"reply",text:"Use the second take.",requestKey:"fixture-matched-final"});
   expect(result.recipientId).toBe("editor");
-  expect(f.sent.map(message=>message.id)).toEqual(["editor","editor"]);
-  expect(f.sent[1].text).toContain("Use the second take.");
+  expect(f.sent.filter(message=>!isJudgmentNotice(message.text)).map(message=>message.id)).toEqual(["editor","editor"]);
+  expect(f.sent.filter(message=>!isJudgmentNotice(message.text))[1].text).toContain("Use the second take.");
   expect((await f.snapshot()).replyHistory?.some(entry=>entry.answer==="Use the second take.")).toBe(true);
 
   f.append("editor",{type:"user_message",text:"Review today's revised cut.",clientMessageId:"new-edit-request"});
@@ -179,7 +185,7 @@ test("a clarification on a tracked card with inline native controls keeps the th
   expect(next.question).toBe(original.question);
   expect(next.version).not.toBe(original.version);
   await expect(f.ask({...input,requestKey:"fixture-matched-request-after-revision"})).rejects.toThrow();
-  expect(f.sent).toHaveLength(2);
+  expect(f.sent.filter(message=>!isJudgmentNotice(message.text))).toHaveLength(2);
 });
 
 test("reopening the board confirms the exact accepted question before the assistant replies", async () => {
@@ -237,4 +243,51 @@ test("a clarification photo receipt from the previous release reuses its accepte
   expect(f.sent).toHaveLength(1);
   f.append(item.sessionId,{type:"assistant_message",text:"Use the second sample."});
   expect((await f.snapshot()).clarifications[0]).toMatchObject({messageId:oldId,status:"sent",response:"Use the second sample."});
+});
+
+test("a short reply to a restored card never joins the turn of the session's next question bare",async()=>{
+  const f=await fixture();
+  f.append("editor",{type:"assistant_message",text:"Q3. Shall I keep the original cutoff?"});
+  const before=(await f.snapshot()).sessions.find(row=>row.id==="editor").decision;
+  await f.ask({card:{kind:"session",projectId:"studio",sessionId:"editor",version:before.version},
+    recipientId:"editor",question:"What is the current value?",requestKey:"fixture-restored-question"});
+  // The explanation asks a new question. The board still shows the original card for the answer.
+  f.append("editor",{type:"assistant_message",text:"The current value is 0.04 seconds.\nShall I also trim the intro? Please choose one."});
+  expect((await f.snapshot()).sessions.find(row=>row.id==="editor").decision?.version).toBe(before.version);
+  f.steering.add("editor");
+  const sent=f.sent.length;
+  const result=await f.answer({projectId:"studio",sessionId:"editor",recipientId:"editor",version:before.version,
+    action:"reply",text:"yes",requestKey:"fixture-restored-answer"});
+  expect(result.queued).toBe(true);
+  expect(f.sent.slice(sent)).toEqual([]);
+});
+
+test("a reply to a restored card closes the original question, and the session's new question stays open",async()=>{
+  const f=await fixture();
+  f.append("editor",{type:"assistant_message",text:"Q3. Shall I keep the original cutoff?"});
+  const before=(await f.snapshot()).sessions.find(row=>row.id==="editor").decision;
+  await f.ask({card:{kind:"session",projectId:"studio",sessionId:"editor",version:before.version},
+    recipientId:"editor",question:"What is the current value?",requestKey:"fixture-restored-question-idle"});
+  f.append("editor",{type:"assistant_message",text:"The current value is 0.04 seconds.\nShall I also trim the intro? Please choose one."});
+  expect((await f.snapshot()).sessions.find(row=>row.id==="editor").decision?.version).toBe(before.version);
+  await f.answer({projectId:"studio",sessionId:"editor",recipientId:"editor",version:before.version,
+    action:"reply",text:"Keep the original cutoff.",requestKey:"fixture-restored-answer-idle"});
+  f.append("editor",{type:"assistant_message",text:"Kept the original cutoff."});
+  const after=(await f.snapshot()).sessions.find(row=>row.id==="editor");
+  expect(after.decision?.question).toContain("trim the intro");
+  expect(after.keptQuestion?.older ?? []).toEqual([]);
+});
+
+test("a queued reply whose question closed another way leaves the top of the board in the same snapshot",async()=>{
+  const f=await fixture();
+  const at="2030-01-02T01:00:00.000Z";
+  new PreferenceStore(f.scopePath).change(scope=>{
+    scope.queuedDecisions["77777777-7777-4777-8777-777777777777"]={input:{projectId:"studio",sessionId:"editor",recipientId:"editor",version:"v1",action:"reply",
+      text:"Q1 · Padding?: A · 0.1s",requestKey:"request-editor-0001"},at,title:"Q1 · Padding?",fingerprint:"f",serverId:null,stopped:true,photos:[],question:"k-padding"};
+    scope.closedQuestions["k-padding"]={sessionId:"editor",at:"2030-01-02T02:00:00.000Z",reason:"coordinator",question:"Q1 · Padding?",evidence:"Answered on the ledger card.",by:"coordinator",projectId:"studio"};
+  });
+  const board=await f.snapshot();
+  expect(board.queuedConversations ?? []).toEqual([]);
+  expect(board.replyHistory?.some(entry=>entry.skipped && entry.title==="Q1 · Padding?")).toBe(true);
+  expect(f.sent).toEqual([]);
 });

@@ -1,5 +1,6 @@
 import { useBoardLanguage } from "./language";
-import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import { Modal } from "@getpaseo/plugin/client/ui";
+import { AutoGrowInput } from "./auto-grow-input";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { Button, type Theme } from "./controls";
@@ -72,7 +73,7 @@ export function NoteEditor({ session, note, theme, onClose, onSave, onSetReporti
         </View>
         {note?.origin === "agent" && note.kind !== "clear" &&
           <Text style={{ color: c.foregroundMuted }}>{t("세션이 남긴 보고입니다. 원문에서 결과를 확인하고 기록을 저장하세요.", "The session submitted this report. Verify the result in the original conversation before saving.")}</Text>}
-        <TextInput accessibilityLabel={noteLabel(kind, t)} multiline maxLength={2000} editable={!busy} value={text} onChangeText={setText}
+        <AutoGrowInput accessibilityLabel={noteLabel(kind, t)} multiline maxLength={2000} editable={!busy} value={text} onChangeText={setText}
           placeholder={{ question: t("어떤 결정을 내려야 하나요?", "What decision is needed?"), review: t("무엇을 확인하면 될까요?", "What needs review?"), done: t("완료를 확인한 결과나 링크를 적어 주세요.", "Add a result or link that confirms completion.") }[kind]}
           placeholderTextColor={c.foregroundMuted}
           style={{ minHeight: 100, textAlignVertical: "top", padding: 12, color: c.foreground, borderRadius: 7, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0 }} />
@@ -88,11 +89,11 @@ export function NoteEditor({ session, note, theme, onClose, onSave, onSetReporti
             <Button theme={theme} label={t("기록 해제", "Clear note")} disabled={busy || conflict} onPress={() => void submit("clear")} />}
           <Button theme={theme} label={t("취소", "Cancel")} disabled={busy} onPress={onClose} />
         </View>
-        <View style={{ gap: 7, borderTopWidth: 1, borderColor: c.border, paddingTop: 10 }}>
+        {!session.serverId && <View style={{ gap: 7, borderTopWidth: 1, borderColor: c.border, paddingTop: 10 }}>
           <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("이 세션의 보드 보고 받기", "Board reports from this session")} · {session.reporting ? t("켬", "On") : t("끔", "Off")}</Text>
           <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("Paseo 도구 연결(MCP)을 허용한 호스트에서 쓸 수 있습니다. 켠 세션은 다음에 대화용으로 열릴 때부터 질문과 확인할 결과를 자기 카드에 올릴 수 있습니다.", "Available on hosts that allow Paseo tools (MCP). The next time you open this session for a conversation, it can add questions and results to its card.")}</Text>
           <Button theme={theme} label={session.reporting ? t("보드 보고 끄기", "Turn off board reports") : t("보드 보고 켜기", "Turn on board reports")} disabled={busy} onPress={() => void toggleReporting()} />
-        </View>
+        </View>}
       </Modal.Content>
     </Modal>
   );

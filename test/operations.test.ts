@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { isBoardPhotoMessage, readSessionPhoto } from "../shared/session-photos";
+import { listSentRequests } from "../shared/sent-requests";
 import { photoDigest } from "../server/reply-photos";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -45,6 +46,8 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
   const nativePins = new Map<string, string>();
   const sessions = new Map<string, CreateInput>();
   const sent: { agentId: string; text: string; messageId: string }[] = [];
+  // Sent messages show up in a session's conversation only once `visible` is set.
+  const history = { visible: false };
   const events: string[] = [];
   const activity = { quotas: {} as Record<string,number>, modes: [{id:"auto",label:"Default Permissions"}, {id:"auto-review",label:"Auto-review"}], beforeModelList: () => {}, providers: ["codex", "cursor"] };
   const runtime = { supportsToolInvocations:true, supportsMcpServers:true };
@@ -75,7 +78,9 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
         const existing = sessions.get(id);
         return existing ? {agent: {id, workspaceId, provider:existing.config.provider.split("/", 1)[0], options:existing.config.options,
           capabilities:runtime, currentModeId: existing.config.modeId, status:"idle", pendingPermissions:[], metadata: existing.metadata}} : null;
-      }, send: async (text: string, options: {messageId: string}) => { sent.push({agentId:id, text, messageId:options.messageId}); } }),
+      }, send: async (text: string, options: {messageId: string}) => { sent.push({agentId:id, text, messageId:options.messageId}); },
+      timeline: { refetch: async () => page(history.visible ? sent.filter(m => m.agentId === id)
+        .map(m => ({item: {type: "user_message", messageId: m.messageId, text: m.text}})) : []) } }),
     },
     providers: {
       listUsage: async () => ({requestId:"usage",fetchedAt:new Date().toISOString(),providers:Object.entries(activity.quotas).map(([providerId,remainingPct])=>({
@@ -106,7 +111,7 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
     const output = await t.execute(t.input.parse(input) as never, { paseo, agent: { id: caller } } as unknown as PluginHandlerContext & {agent: {id: string}});
     return JSON.parse(output.text);
   }
-  return { handlers, events, sessions, sent, activity, runtime, store, call, tool, dir, paseo };
+  return { handlers, events, sessions, sent, history, activity, runtime, store, call, tool, dir, paseo };
 }
 
 test("initial setup requests only the diagnostics needed for its coordinator preview", async () => {
@@ -283,6 +288,60 @@ test("competing photo drafts cannot reuse a coordinator work request key",async(
   const results=await Promise.allSettled([s.call(requestWork,{...input,images:[png]}),s.call(requestWork,{...input,images:[webp]})]);
   expect(results.map(r=>r.status).sort()).toEqual(["fulfilled","rejected"]);
   expect(s.sent).toHaveLength(1);
+  expect((await s.call(listSentRequests, {})).requests.map((request: {messageId: string}) => request.messageId)).toEqual([s.sent[0].messageId]);
+});
+
+test("a sent work request stays on the board with its text, photos, coordinator and delivery", async () => {
+  const s = scenario();
+  const input = {coordinator, text: "Review the release notes and split the work.", requestKey: "history-request-01", images: [png]};
+  await s.call(requestWork, input);
+  const [request] = (await s.call(listSentRequests, {})).requests;
+  expect(request).toMatchObject({coordinatorId: coordinator, messageId: s.sent[0].messageId, text: input.text, photoCount: 1, status: "sent"});
+  expect(await s.call(readSessionPhoto, {sessionId: coordinator, messageId: request.messageId, index: 0})).toEqual({count: 1, image: png});
+  s.history.visible = true;
+  expect((await s.call(listSentRequests, {})).requests).toEqual([{...request, status: "delivered"}]);
+  // A retry of the same request is the same entry, at the time it was first sent.
+  await s.call(requestWork, input);
+  expect((await s.call(listSentRequests, {})).requests).toEqual([{...request, status: "delivered"}]);
+  await s.call(requestWork, {coordinator, text: "Then check the links.", requestKey: "history-request-02"});
+  expect((await s.call(listSentRequests, {})).requests.map((entry: {text: string}) => entry.text)).toEqual(["Then check the links.", input.text]);
+});
+
+test("a request with a platform and host is kept and confirmed as the text the coordinator received", async () => {
+  const s = scenario();
+  await s.call(requestWork, {coordinator, text: "Run the desktop smoke test.", requestKey: "history-placed-01", platform: "linux", host: "build-host-a"});
+  expect(s.sent.map(m => m.text)).toEqual(['Run the desktop smoke test.\n\nplatform: linux\nhost: "build-host-a"']);
+  const [request] = (await s.call(listSentRequests, {})).requests;
+  expect(request).toMatchObject({text: s.sent[0].text, status: "sent"});
+  s.history.visible = true;
+  expect((await s.call(listSentRequests, {})).requests).toEqual([{...request, status: "delivered"}]);
+});
+
+test("a request whose delivery was lost stays unconfirmed until it is seen or retried; a refused request is never listed", async () => {
+  const s = scenario();
+  const input = {coordinator, text: "Draft the migration plan.", requestKey: "history-lost-01"};
+  const ref = s.paseo.agents.ref;
+  const lost = {...s.paseo, agents: {...s.paseo.agents, ref: (id: string) => ({...ref(id), send: async (text: string, options: {messageId: string}) => {
+    s.sent.push({agentId: id, text, messageId: options.messageId});
+    throw Error("lost acknowledgment");
+  }})}};
+  await expect(s.call(requestWork, input, lost)).rejects.toThrow("lost acknowledgment");
+  expect((await s.call(listSentRequests, {})).requests.map((entry: {status: string}) => entry.status)).toEqual(["pending"]);
+  s.history.visible = true;
+  expect((await s.call(listSentRequests, {})).requests.map((entry: {status: string}) => entry.status)).toEqual(["delivered"]);
+  s.history.visible = false;
+  await expect(s.call(requestWork, {...input, requestKey: "history-lost-02"}, lost)).rejects.toThrow("lost acknowledgment");
+  await s.call(requestWork, {...input, requestKey: "history-lost-02"});
+  expect((await s.call(listSentRequests, {})).requests.map((entry: {status: string}) => entry.status)).toEqual(["sent", "delivered"]);
+  await expect(s.call(requestWork, {...input, coordinator: "different-session", requestKey: "history-refused"})).rejects.toThrow(/코디네이터/);
+  expect((await s.call(listSentRequests, {})).requests).toHaveLength(2);
+});
+
+test("a history that cannot be written never stops a work request", async () => {
+  const s = scenario();
+  mkdirSync(join(s.store.directory, "sent-requests.json"));
+  await s.call(requestWork, {coordinator, text: "Still deliver this.", requestKey: "history-unwritable"});
+  expect(s.sent.map(m => m.text)).toEqual(["Still deliver this."]);
 });
 
 test("coordinator previews its managed workspaces and live route; no worker-create RPC is exposed to a card", async () => {
@@ -558,4 +617,227 @@ test("usage-aware worker plans and dispatch agree, recheck capacity before creat
   expect((await s.call(operationState,{})).usageRouting).toBe(false);
   await expect(s.call(setUsageRouting,{enabled:true,expectedRevision:status.revision})).rejects.toThrow();
   expect(await preview()).toEqual(route);
+});
+
+// Replacing with a model the person picked in the replacement box.
+function replacementScenario() {
+  const s = scenario();
+  // Two coordinator-capable providers: the recommended one and the one the person picks instead.
+  s.activity.providers = ["claude", "codex"];
+  s.activity.modes = [{id:"auto",label:"Auto mode"}, {id:"auto-review",label:"Auto-review"}];
+  const picked = {provider:"claude", model:alternate.model, effort:null};
+  const replace = {replace:true, expectedCoordinator:coordinator};
+  return { ...s, picked, replace };
+}
+
+test("a model picked for one replacement is used without changing the saved routing", async () => {
+  const s = replacementScenario();
+  const before = s.store.read();
+  const created = await s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"once"});
+  expect(s.sessions.get(created.sessionId)?.config).toMatchObject({provider:"claude/" + alternate.model, modeId:"auto"});
+  expect(s.store.read().coordinator).toBe(created.sessionId);
+  expect(s.store.read().routing).toEqual(before.routing);
+  expect(s.store.read().routingRevision).toBe(before.routingRevision);
+});
+
+test("a picked model saved as the default becomes the first M candidate and keeps the earlier ones as fallbacks", async () => {
+  const s = replacementScenario();
+  await s.call(updateRouting, {grade:"M", candidates:[route], expectedRevision:0});
+  const created = await s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
+  expect(s.sessions.get(created.sessionId)?.config.provider).toBe("claude/" + alternate.model);
+  expect(s.store.read().routing.M).toEqual([s.picked, route]);
+  expect(s.store.read().routingRevision).toBe(2);
+  // The next replacement without a pick resolves to the remembered model.
+  const state = await s.call(operationState, {});
+  expect(state.routing.M[0]).toEqual(s.picked);
+  const next = await s.call(setupCoordinator, {replace:true, expectedCoordinator:created.sessionId, expectedRoute:s.picked, expectedModeId:"auto"});
+  expect(s.sessions.get(next.sessionId)?.config.provider).toBe("claude/" + alternate.model);
+  // Picking the model that is already first changes nothing.
+  await s.call(setupCoordinator, {replace:true, expectedCoordinator:next.sessionId, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
+  expect(s.store.read().routing.M).toEqual([s.picked, route]);
+  expect(s.store.read().routingRevision).toBe(2);
+});
+
+test("a picked model with no saved M routing starts the list, and a full list drops its last fallback", async () => {
+  const s = replacementScenario();
+  await s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
+  // The board's own choice until now stays behind the pick, so losing the picked provider does not leave M empty.
+  expect(s.store.read().routing.M).toEqual([s.picked, route]);
+  const same = replacementScenario();
+  await same.call(setupCoordinator, {...same.replace, expectedRoute:route, expectedModeId:"auto-review", selection:"default"});
+  expect(same.store.read().routing.M).toEqual([route]);
+  const full = replacementScenario();
+  const fallbacks = Array.from({length:12}, (_, index) => ({provider:"codex", model:"fixture-" + index, effort:null}));
+  full.store.change(scope => { scope.routing.M = fallbacks; });
+  await full.call(setupCoordinator, {...full.replace, expectedRoute:full.picked, expectedModeId:"auto", selection:"default"});
+  expect(full.store.read().routing.M).toEqual([full.picked, ...fallbacks.slice(0, 11)]);
+});
+
+test("a picked model outside the catalog, with an unsupported effort or from an excluded provider replaces nobody", async () => {
+  const s = replacementScenario();
+  const attempts = [
+    {...s.picked, model:"not-in-catalog"},
+    {...s.picked, effort:"imaginary"},
+    {provider:"unregistered", model:alternate.model, effort:null},
+  ];
+  for (const expectedRoute of attempts) {
+    for (const selection of ["once", "default"]) {
+      await expect(s.call(setupCoordinator, {...s.replace, expectedRoute, selection})).rejects.toThrow(/사용할 수 있는|권한 모드/);
+    }
+  }
+  const state = await s.call(operationState, {});
+  await s.call(setProviderInclusion, {provider:"claude", included:false, expectedRevision:state.revision});
+  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"})).rejects.toThrow(/사용할 수 있는/);
+  expect(s.sessions.size).toBe(0);
+  expect(s.store.read().coordinator).toBe(coordinator);
+  expect(s.store.read().routing.M).toBeUndefined();
+});
+
+test("a picked model needs a verified coordinator mode, and a changed mode stops the replacement", async () => {
+  const s = replacementScenario();
+  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"default", selection:"once"})).rejects.toThrow(/권한 모드/);
+  const custom = {provider:"custom-agent", model:"custom/v1", effort:null};
+  // Refused beside a provider with a coordinator mode, and also when it is the only provider on the host.
+  for (const providers of [["claude", "custom-agent"], ["custom-agent"]]) {
+    s.activity.providers = providers;
+    await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:custom, selection:"once"})).rejects.toThrow(/사용할 수 있는/);
+  }
+  expect(s.sessions.size).toBe(0);
+  expect(s.store.read().coordinator).toBe(coordinator);
+});
+
+test("a retry of the same picked replacement returns the same session, and a stale screen cannot swap the default behind it", async () => {
+  const s = replacementScenario();
+  const input = {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"};
+  const created = await s.call(setupCoordinator, input);
+  // The response was lost and the same request is sent again.
+  const retried = await s.call(setupCoordinator, input);
+  expect(retried).toMatchObject({sessionId:created.sessionId, reused:true, defaultSaved:true});
+  expect(s.sessions.size).toBe(1);
+  const saved = s.store.read();
+  expect(saved.routing.M).toEqual([s.picked, route]);
+  // Another screen still shows the earlier coordinator and picks a different model.
+  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:route, expectedModeId:"auto-review", selection:"default"})).rejects.toThrow(/바뀌었습니다/);
+  expect(s.sessions.size).toBe(1);
+  expect(s.store.read().coordinator).toBe(created.sessionId);
+  expect(s.store.read().routing.M).toEqual(saved.routing.M);
+  expect(s.store.read().routingRevision).toBe(saved.routingRevision);
+});
+
+test("keeping the current coordinator never saves a picked model as the default", async () => {
+  const s = replacementScenario();
+  const kept = await s.call(setupCoordinator, {replace:false, expectedCoordinator:coordinator, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
+  expect(kept).toMatchObject({sessionId:coordinator, reused:true, defaultSaved:false});
+  expect(s.store.read().routing.M).toBeUndefined();
+  expect(s.store.read().routingRevision).toBe(0);
+});
+
+test("a picked model wins over usage-based routing, which still applies when nothing is picked", async () => {
+  const s = replacementScenario();
+  s.activity.quotas = {claude:5, codex:95};
+  const state = await s.call(operationState, {});
+  expect(state.usageRouting).toBe(true);
+  // Left to the board, the provider with more capacity is chosen and a stale expectation is refused.
+  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto"})).rejects.toThrow(/코디네이터 모델/);
+  const created = await s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"once"});
+  expect(s.sessions.get(created.sessionId)?.config.provider).toBe("claude/" + alternate.model);
+  expect(s.store.read().routing.M).toBeUndefined();
+});
+
+test("a failed replacement does not remember the picked model", async () => {
+  const s = replacementScenario();
+  s.store.change(scope => { scope.projects = []; });
+  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"})).rejects.toThrow(/프로젝트/);
+  expect(s.store.read().routing.M).toBeUndefined();
+  expect(s.store.read().routingRevision).toBe(0);
+});
+
+test("the fallback kept behind a remembered pick is the model the board recommended, usage included", async () => {
+  const s = replacementScenario();
+  // With more capacity on the other provider, the board itself would have chosen it.
+  s.activity.quotas = {claude:95, codex:5};
+  await s.call(setupCoordinator, {...s.replace, expectedRoute:route, expectedModeId:"auto-review", selection:"default"});
+  expect(s.store.read().routing.M).toEqual([route, s.picked]);
+  const plain = replacementScenario();
+  plain.activity.quotas = {claude:95, codex:5};
+  const state = await plain.call(operationState, {});
+  await plain.call(setUsageRouting, {enabled:false, expectedRevision:state.revision});
+  await plain.call(setupCoordinator, {...plain.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
+  expect(plain.store.read().routing.M).toEqual([s.picked, route]);
+});
+
+// The routing editor saves every change at once and undoes by saving the earlier list.
+test("each routing change is saved on its own, and undoing a first change returns the grade to the recommendation", async () => {
+  const s = scenario();
+  const before = await s.call(operationState, {});
+  expect(before.routing.C).toBeUndefined();
+  await s.call(updateRouting, {grade:"C", candidates:[alternate, route], expectedRevision:before.revision});
+  await s.call(updateRouting, {grade:"C", candidates:[route, alternate], expectedRevision:before.revision + 1});
+  expect((await s.call(operationState, {})).routing.C).toEqual([route, alternate]);
+  // Undo of the reorder, then of the first change.
+  await s.call(updateRouting, {grade:"C", candidates:[alternate, route], expectedRevision:before.revision + 2});
+  await s.call(updateRouting, {grade:"C", candidates:[], expectedRevision:before.revision + 3});
+  const after = await s.call(operationState, {});
+  expect(after.routing.C).toBeUndefined();
+  expect(after.revision).toBe(before.revision + 4);
+  expect((await s.tool("plan_board_assignment", {})).routes.find(r => r.grade === "C").route).toEqual(route);
+});
+
+test("a change made from a stale screen is refused and reports nothing as saved", async () => {
+  const s = scenario();
+  await s.call(updateRouting, {grade:"C", candidates:[alternate], expectedRevision:0});
+  await expect(s.call(updateRouting, {grade:"D", candidates:[route], expectedRevision:0})).rejects.toThrow(/배정표가 바뀌었습니다/);
+  const state = await s.call(operationState, {});
+  expect(state.routing).toEqual({C:[alternate]});
+  expect(state.revision).toBe(1);
+});
+
+test("the server checks every saved candidate again: effort, catalog, grade and excluded providers", async () => {
+  const s = scenario();
+  const refuse = async (grade: string, candidate: unknown) => {
+    const {revision} = await s.call(operationState, {});
+    await expect(s.call(updateRouting, {grade, candidates:[candidate], expectedRevision:revision})).rejects.toThrow(/사용할 수 있는|등급/);
+  };
+  await refuse("C", {...route, effort:"imaginary"});
+  await refuse("C", {...route, model:"not-in-catalog"});
+  await refuse("A", alternate);
+  await s.call(setProviderInclusion, {provider:"cursor", included:false, expectedRevision:0});
+  await refuse("C", alternate);
+  const state = await s.call(operationState, {});
+  expect(state.routing).toEqual({});
+  expect(state.revision).toBe(1);
+});
+
+// Turning an account off for automatic assignment is stored as leaving its provider out.
+test("an account turned off is left out of the recommendation and of usage-based selection, and comes back when turned on", async () => {
+  const s = scenario();
+  // Usage favours cursor for C, so the board would pick it.
+  s.activity.quotas = {codex:10, cursor:90};
+  const routeFor = async (grade: string) => (await s.tool("plan_board_assignment", {})).routes.find(r => r.grade === grade).route;
+  expect(await routeFor("C")).toEqual(alternate);
+  const first = await s.call(operationState, {});
+  await s.call(setProviderInclusion, {provider:"cursor", included:false, expectedRevision:first.revision});
+  expect(await routeFor("C")).toEqual(route);
+  expect(await routeFor("D")).toEqual(route);
+  const off = await s.call(operationState, {});
+  expect(off.providers.find(p => p.id === "cursor").included).toBe(false);
+  expect(off.catalog.some(m => m.provider === "cursor")).toBe(false);
+  // A stale screen cannot flip it back.
+  await expect(s.call(setProviderInclusion, {provider:"cursor", included:true, expectedRevision:first.revision})).rejects.toThrow(/바뀌었습니다/);
+  await s.call(setProviderInclusion, {provider:"cursor", included:true, expectedRevision:off.revision});
+  expect(await routeFor("C")).toEqual(alternate);
+});
+
+test("with every account turned off nothing is assigned, and an unknown account cannot be switched", async () => {
+  const s = scenario();
+  await s.call(setProviderInclusion, {provider:"codex", included:false, expectedRevision:0});
+  await s.call(setProviderInclusion, {provider:"cursor", included:false, expectedRevision:1});
+  const state = await s.call(operationState, {});
+  expect(state.catalog).toEqual([]);
+  expect(state.providers.every(p => !p.included)).toBe(true);
+  for (const entry of (await s.tool("plan_board_assignment", {})).routes) expect(entry.route).toBeNull();
+  await expect(s.tool("assign_board_worker", {job})).rejects.toThrow(/미리보기/);
+  await expect(s.call(setupCoordinator, {replace:true, expectedCoordinator:coordinator, expectedRoute:route, selection:"once"})).rejects.toThrow(/사용할 수 있는/);
+  await expect(s.call(setProviderInclusion, {provider:"not-on-this-host", included:false, expectedRevision:state.revision})).rejects.toThrow(/실행기/);
+  expect(s.sessions.size).toBe(0);
 });

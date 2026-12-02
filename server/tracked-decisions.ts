@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { OwnerHint } from "./remote-owner";
+import { closeSync, fstatSync, mkdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, parse } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -7,16 +8,21 @@ import { sortTrackedByPriority } from "../shared/decision-priority";
 import type { SessionRow } from "../shared/contract";
 import { readReplyPhoto, replyOrigin, type ReplyEntry } from "../shared/reply-history";
 import { MAX_WORK_IMAGES, WORK_IMAGE_MIME_TYPES, type WorkImage } from "../shared/work-images";
-import { describePhotos, readLocalPhoto, removeLocalPhotos, saveLocalPhotos } from "./reply-photos";
+import { describePhotos, readLocalPhoto, removeLocalPhotos, saveLocalPhotos, type PhotoReference } from "./reply-photos";
 import { boardPhotoMessageId } from "../shared/session-photos";
 import { SessionPhotoStore } from "./session-photos";
-import { trackedReplyMessage, trackedReplyOrigin } from "./decision-message";
+import { openNoFollowSync } from "./safe-open";
+import { REPLY_HEADER_VERSION, trackedReplyMessage, trackedReplyOrigin } from "./decision-message";
 import type { Evidence } from "./conversation";
+import type { LedgerDiagnostics } from "../shared/ledger-diagnostics";
 import type { MergeTarget, PullRequestView } from "../shared/prs";
 import {
-  cancelQueuedReply, resolveTrackedDecision, trackedDecisionInputSchema, trackedPullTarget, trackedKey, trackedMatches, usesSourceCoordinator,
-  type RoutedTrackedDecision, type TrackedDecisionInput, type TrackedDecisionView, type TrackedResolution,
+  cancelQueuedReply, legacyTrackedAnswer, resolveTrackedDecision, trackedDecisionInputSchema, trackedPullTarget, trackedKey, trackedMatches, usesSourceCoordinator,
+  type RoutedTrackedDecision, type TrackedDecisionInput, type TrackedDecisionView, type TrackedReplyReason, type TrackedResolution,
 } from "../shared/tracked-decisions";
+
+import { canChangeQueue, parallelState, type QueueAction } from "../shared/busy-delivery";
+import { ledgerCardId } from "./open-questions";
 
 const maxBytes = 8 * 1024 * 1024;
 const feed = z.union([z.object({version:z.literal(1),items:z.array(z.unknown())}).transform(v=>v.items),z.array(z.unknown())]);
@@ -24,18 +30,32 @@ const sourceAuthority = z.object({sourceCoordinatorId:z.string().min(1).max(256)
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const photoReference = z.object({mimeType:z.enum(WORK_IMAGE_MIME_TYPES), digest:sha256});
 const receipt = z.object({
-  queue:z.object({source:z.string(),projectId:z.string().nullable(),id:z.string(),owner:z.string().nullish(),
+  queue:z.object({source:z.string(),projectId:z.string().nullable(),id:z.string(),owner:z.string().nullish(),parallel:parallelState.optional(),
     questionIndexes:z.array(z.number().int().nonnegative()).max(128).optional(),stopped:z.boolean().default(false)}).optional(),
   legacySession:replyOrigin.pick({sessionId:true,sessionHost:true,sessionProjectId:true}).optional(),
   origin:replyOrigin.optional(), messageHash:sha256.optional(), photos:z.array(photoReference).max(MAX_WORK_IMAGES).optional(),
+  // The form of the card context sent with the reply. Absent on replies recorded before `mayBe` was added.
+  headerVersion:z.literal(REPLY_HEADER_VERSION).optional(),
   reviewedBy:z.string().optional(), reviewReason:z.string().optional(), title:z.string().optional(), coordinator:z.boolean().optional(), response:z.string().optional(),key:z.string(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),at:z.string().datetime(),answer:z.string().max(4000).optional(), recipientId:z.string().optional(), messageId:z.string().uuid().optional(), pending:z.boolean().optional()});
 const receipts = z.object({version:z.literal(1),items:z.array(receipt)});
 type SourceStatus = TrackedDecisionView["status"];
-type InputRow = {key:string;fingerprint:string;item:RoutedTrackedDecision};
+type InputRow = {key:string;fingerprint:string;item:RoutedTrackedDecision;historyUnavailable:boolean};
 type Receipt = z.output<typeof receipt>;
-type PendingDelivery = { ready:boolean; send:(answer:string,messageId:string,images?:WorkImage[])=>Promise<void>; accepted:(answer:string,messageId:string)=>Promise<boolean>; stillCurrent:()=>boolean };
+// `redirectable` says whether a new reply may still go to the fallback. A redirected delivery without it sends nothing new.
+type PendingDelivery = { ready:boolean; verbatim?:boolean; send:(answer:string,messageId:string,images?:WorkImage[])=>Promise<void>; accepted:(messageId:string,matches:(text:string)=>boolean)=>Promise<boolean>; stillCurrent:()=>boolean; redirectable?:()=>boolean };
+export type BlockedDelivery = { blocked:TrackedReplyReason };
+export type Prepared = PendingDelivery | BlockedDelivery | null;
+// Asks the session that took a reply the board already sent whether the reply is in its conversation, and whether that
+// session was deleted or archived. It never sends.
+type SentCheck = {
+  arrived:(recipientId:string,messageId:string,matches:(text:string)=>boolean)=>Promise<boolean>;
+  gone:(recipientId:string)=>Promise<boolean>;
+};
+const notChecked:SentCheck = {arrived:async () => false, gone:async () => false};
+const holdMs = 10 * 60_000;
 type Attempt = z.output<typeof resolveTrackedDecision.output> & {queueId?:string};
-type AdditionalSources = unknown[] | {items:unknown[];partial:boolean};
+const changed = (reason?:TrackedReplyReason):Attempt => ({status:"changed", ...(reason ? {reason} : {})});
+type AdditionalSources = unknown[] | {items:unknown[];partial?:boolean;diagnostics?:LedgerDiagnostics};
 type ReadSources = (selected:Set<string>)=>AdditionalSources;
 
 function validQuestions(row:TrackedDecisionInput,input:TrackedResolution) {
@@ -47,11 +67,38 @@ function receiptKey(key: string, fingerprint: string): string {
   return JSON.stringify([key, fingerprint]);
 }
 
+// A receipt written before the answer lead holds the same reply in its older form.
+function sameAnswer(recorded:string|undefined,answer:string|undefined,item:TrackedDecisionInput) {
+  return (recorded ?? "")===(answer ?? "") || (recorded ?? "")===legacyTrackedAnswer(item,answer ?? "");
+}
+
+function sameContent(receipt:Receipt,input:TrackedResolution,photos:readonly PhotoReference[],item:TrackedDecisionInput) {
+  return sameAnswer(receipt.answer,input.answer,item) && JSON.stringify(receipt.photos ?? [])===JSON.stringify(photos);
+}
+
+function sameReply(receipt:Receipt,input:TrackedResolution,photos:readonly PhotoReference[],item:TrackedDecisionInput) {
+  return receipt.recipientId===input.recipientId && sameContent(receipt,input,photos,item);
+}
+
+// An unconfirmed reply to an earlier revision holds its card for `holdMs`, and only while the session that took it is
+// still there. When that session cannot be asked, the reply keeps holding the card until the time runs out.
+async function holdsCard(receipt:Receipt, check:SentCheck) {
+  if (!receipt.recipientId || !(Date.now()-Date.parse(receipt.at) < holdMs)) return false;
+  try { return !(await check.gone(receipt.recipientId)); }
+  catch { return true; }
+}
+
+// The recorded message is matched by its hash, which still holds after the card has changed.
+function sentAs(receipt:Receipt) {
+  return (text:string) => typeof text==="string" &&
+    (receipt.messageHash ? createHash("sha256").update(text).digest("hex")===receipt.messageHash : text===(receipt.answer ?? ""));
+}
+
 function readJson(path:string):{data:unknown;status:"ok"} | {status:"absent"|"invalid"|"unavailable"} {
   let fd:number|undefined;
   try {
     // Only regular files, and never allocate unbounded output for a growing export.
-    fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK|(constants.O_NOFOLLOW ?? 0));
+    fd=openNoFollowSync(path);
     const stat=fstatSync(fd);
     if(!stat.isFile() || stat.size>maxBytes) return {status:"invalid"};
     const buffer=Buffer.alloc(stat.size+1);
@@ -81,13 +128,14 @@ export class TrackedDecisionStore {
     this.resolutionPath=join(file.dir,file.name+".resolved.json");
   }
 
-  private load(selected:Set<string>):{status:SourceStatus;rows:Map<string,InputRow>} {
+  private load(selected:Set<string>):{status:SourceStatus;rows:Map<string,InputRow>;diagnostics?:LedgerDiagnostics} {
     const rows=new Map<string,InputRow>();
     const input=readJson(this.path);
     if(input.status==="invalid" || input.status==="unavailable")return {status:input.status,rows};
     let sources:AdditionalSources;
     try{sources=this.readSources?.(new Set(selected)) ?? [];}catch{return {status:"unavailable",rows};}
-    const partial=!Array.isArray(sources) && sources.partial;
+    const diagnostics = Array.isArray(sources) ? undefined : sources.diagnostics;
+    const partial = !Array.isArray(sources) && (sources.partial || !!diagnostics);
     const extra=Array.isArray(sources) ? sources : sources.items;
     const raw=feed.safeParse(input.status==="ok"?input.data:[]);
     if(!raw.success || !Array.isArray(extra) || raw.data.length+extra.length>5000)return {status:"invalid",rows};
@@ -99,18 +147,21 @@ export class TrackedDecisionStore {
       const key=trackedKey(item);
       if(rows.has(key))return {status:"invalid",rows:new Map()};
       // An old feed without a host and a current feed explicitly marking this host are the same record.
-      // Display-only scheduling metadata must not reopen an answered version.
-      const {dueAt, blocksWork, ...content} = item;
+      // Display-only scheduling, PR references and the reply offered to fill in must not reopen an answered version.
+      const {dueAt, blocksWork, pullTarget, pullRepository, recommendedReply, ...content} = item;
       const fingerprint=createHash("sha256").update(JSON.stringify({...content,sessionHost:item.sessionHost ?? undefined})).digest("hex");
       // Authority belongs to the operator-configured importer. Keep it out of
       // the content fingerprint so rotating owners cannot reopen old receipts.
-      if (index >= raw.data.length) {
+      const imported = index >= raw.data.length;
+      if (imported) {
         const owner = sourceAuthority.safeParse(entry);
         item.sourceCoordinatorId = owner.success ? owner.data.sourceCoordinatorId : null;
       }
-      rows.set(key,{key,fingerprint,item});
+      const historyUnavailable = imported && typeof entry === "object" && entry !== null &&
+        "historyUnavailable" in entry && entry.historyUnavailable === true;
+      rows.set(key,{key,fingerprint,item,historyUnavailable});
     }
-    if(partial)return {status:"partial",rows};
+    if(partial)return {status:"partial",rows,diagnostics};
     return {status:input.status==="absent" && !extra.length?"absent":"ok",rows};
   }
 
@@ -122,6 +173,17 @@ export class TrackedDecisionStore {
     if(!parsed.success)return null;
     const rows=new Map(parsed.data.items.map(r=>[receiptKey(r.key,r.fingerprint),r]));
     return rows.size===parsed.data.items.length?rows:null;
+  }
+
+  /**
+   * Ledger card revisions (`ledgerCardId`: key and fingerprint) with a resolution on record, closed and not waiting to
+   * send. A later revision of the same card is not resolved by an earlier one. Null when the record cannot be read.
+   */
+  resolvedKeys(): Set<string> | null {
+    const resolved = this.recorded();
+    if (!resolved) return null;
+    return new Set([...resolved.values()].filter(receipt => !receipt.pending && !receipt.queue)
+      .map(receipt => ledgerCardId(receipt.key, receipt.fingerprint)));
   }
 
   mergeRecipient(target: MergeTarget, coordinator: string | null): string | null {
@@ -139,6 +201,13 @@ export class TrackedDecisionStore {
     return owners.size ? (owners.size === 1 ? [...owners][0] : null) : coordinator;
   }
 
+  // Ledger cards that name this session on another host.
+  ownerHints(selected: Set<string>, sessionId: string): OwnerHint[] {
+    const {rows} = this.load(selected);
+    return [...rows.values()].flatMap(({item}) => item.sessionId === sessionId && item.sessionHost
+      ? [{sessionHost:item.sessionHost, projectId:item.projectId, mergeTarget:item.mergeTarget ?? null}] : []);
+  }
+
   // First paint can show local titles while Paseo and GitHub resolve the actionable cards.
   previewTitles(selected: Set<string>): string[] {
     if (!selected.size) return [];
@@ -152,7 +221,7 @@ export class TrackedDecisionStore {
   }
 
   read(selected:Set<string>, sessions:SessionRow[], prs:PullRequestView, evidence: ReadonlyMap<string,Evidence> = new Map()):TrackedDecisionView & { history?:ReplyEntry[] } {
-    const {status,rows}=this.load(selected);
+    const {status,rows,diagnostics}=this.load(selected);
     const resolved=this.recorded();
     if(!resolved)return {items:[],status:"unavailable"};
     const history: ReplyEntry[] = [];
@@ -192,21 +261,24 @@ export class TrackedDecisionStore {
         recipientId:receipt.recipientId, messageId:receipt.messageId, response:receipt.response,
         ...(receipt.photos?.length ? {imageCount:receipt.photos.length, localPhotos:!receipt.recipientId} : {}),
         ...(receipt.reviewedBy ? {reviewedBy:receipt.reviewedBy, reviewReason:receipt.reviewReason} : {}),
+        // An answered card leaves the list but stays in the ledger. Only a full read can tell that it was taken down.
+        ...((status==="ok" || status==="absent") && !source ? {cardRemoved:true as const} : {}),
         status:receipt.queue ? "unsent" : receipt.pending ? "pending" : receipt.recipientId ? "sent" : (receipt.answer || receipt.photos?.length) ? "recorded" : "closed"});
     }
     if (updated) this.save(resolved);
     const scopedSessions=sessions.filter(s=>selected.has(s.projectId));
     const scopedPrs={...prs,items:prs.items.filter(p=>p.projectIds.some(id=>selected.has(id)))};
     const items=[];
-    for(const {key,fingerprint,item} of rows.values()){
+    for(const {key,fingerprint,item,historyUnavailable} of rows.values()){
       const previous=resolved.get(receiptKey(key,fingerprint));
       if(previous && !previous.pending && !previous.queue)continue;
       const queuedReply=previous?.queue && previous.messageId && previous.recipientId
         ? {messageId:previous.messageId,recipientId:previous.recipientId,answer:previous.answer,
-          imageCount:previous.photos?.length ?? 0,stopped:previous.queue.stopped} : undefined;
-      items.push({...item,key,fingerprint,...(queuedReply ? {queuedReply} : {}),...trackedMatches(item,scopedSessions,scopedPrs)});
+          at:previous.at,parallel:previous.queue.parallel,imageCount:previous.photos?.length ?? 0,stopped:previous.queue.stopped} : undefined;
+      items.push({...item,key,fingerprint,...(historyUnavailable ? {historyUnavailable: true as const} : {}),
+        ...(queuedReply ? {queuedReply} : {}),...trackedMatches(item,scopedSessions,scopedPrs)});
     }
-    return {items,status,...(history.length ? {history} : {})};
+    return {items,status,...(diagnostics ? {diagnostics} : {}),...(history.length ? {history} : {})};
   }
 
   readPhoto(key:string,index:number,selected:Set<string>):WorkImage|null {
@@ -226,8 +298,9 @@ export class TrackedDecisionStore {
     const data=this.load(selected);
     if(data.status==="invalid" || data.status==="unavailable")return {status:"unavailable"};
     const row=data.rows.get(trackedKey(input));
-    if(!row)return {status:data.status==="partial"?"unavailable":"changed"};
-    if(row.fingerprint!==input.fingerprint || !validQuestions(row.item,input))return {status:"changed"};
+    if(!row)return data.status==="partial" ? {status:"unavailable"} : changed("removed");
+    if(row.historyUnavailable)return {status:"unavailable"};
+    if(row.fingerprint!==input.fingerprint || !validQuestions(row.item,input))return changed("revised");
     if(proof && usesSourceCoordinator(row.item) && row.item.sourceCoordinatorId !== proof.coordinatorId) return {status:"out-of-scope"};
     const records=this.recorded();
     if(!records)return {status:"unavailable"};
@@ -238,10 +311,10 @@ export class TrackedDecisionStore {
     const photos=describePhotos(input.images);
     const origin=trackedReplyOrigin(row.item,input);
     if(previous) {
-      const differentAnswer=input.answer && input.answer!==previous.answer;
+      const differentAnswer=input.answer && !sameAnswer(previous.answer,input.answer,row.item);
       const samePhotos=JSON.stringify(photos)===JSON.stringify(previous.photos ?? []);
       const differentQuestion=input.questionIndexes && previous.origin && JSON.stringify(previous.origin.questions)!==JSON.stringify(origin.questions);
-      return {status:differentAnswer || !samePhotos || differentQuestion ? "changed" : "already-closed"};
+      return differentAnswer || !samePhotos || differentQuestion ? changed("conflict") : {status:"already-closed"};
     }
     records.set(version,{origin,title:row.item.title,key:row.key,fingerprint:row.fingerprint,at:new Date().toISOString(),
       ...(input.answer?{answer:input.answer}:{}), ...(photos.length ? {photos} : {}),
@@ -263,7 +336,7 @@ export class TrackedDecisionStore {
     return true;
   }
 
-  async deliver(input:TrackedResolution, getScope:()=>Set<string>, prepare:(row:RoutedTrackedDecision)=>Promise<PendingDelivery|null>, queuedId?:string):Promise<Attempt> {
+  async deliver(input:TrackedResolution, getScope:()=>Set<string>, prepare:(row:RoutedTrackedDecision)=>Promise<Prepared>, queuedId?:string, check=notChecked, checkedEarlier=false):Promise<Attempt> {
     const selected=getScope();
     if (!selected.size || (input.projectId && !selected.has(input.projectId))) return {status:"out-of-scope"};
     const key=trackedKey(input), version=receiptKey(key,input.fingerprint);
@@ -271,38 +344,77 @@ export class TrackedDecisionStore {
       const scope=getScope();
       if (!scope.size || (input.projectId && !scope.has(input.projectId))) return {};
       const source=this.load(scope), row=source.rows.get(key);
-      return {row,unavailable:source.status==="invalid" || source.status==="unavailable" || (source.status==="partial" && !row)};
+      return {row,unavailable:source.status==="invalid" || source.status==="unavailable" || row?.historyUnavailable || (source.status==="partial" && !row)};
     };
     const {row,unavailable}=current();
     if (unavailable) return {status:"unavailable"};
-    if (!row || row.fingerprint!==input.fingerprint || !validQuestions(row.item,input) || (!input.answer?.trim() && !input.images?.length) || !input.recipientId) return {status:"changed"};
-    if (usesSourceCoordinator(row.item) && row.item.sourceCoordinatorId !== input.recipientId) return {status:"changed"};
+    if (!row) return changed("removed");
+    if (row.fingerprint!==input.fingerprint) return this.confirmEarlier(input,version,row.item,check);
+    if (!validQuestions(row.item,input)) return changed("revised");
+    if ((!input.answer?.trim() && !input.images?.length) || !input.recipientId) return changed();
+    // A reply this revision already sent is looked for with the session that took it, before the current owner and
+    // route are checked. Looking only reads that conversation, so a rotated owner cannot strand the reply.
+    const sentBefore=this.recorded()?.get(version);
+    if (sentBefore?.pending && !sentBefore.queue && sameContent(sentBefore,input,describePhotos(input.images),row.item)) {
+      const {status,recipientId}=await this.confirm(version,sentBefore,check,input.recipientId);
+      if (status==="sent") return {status,...(recipientId ? {recipientId} : {})};
+    }
+    const fallback=input.route==="coordinator";
+    if (fallback && row.item.where!=="session") return changed("recipient-changed");
+    const owned=fallback ? row.item.sourceCoordinatorId!==undefined : usesSourceCoordinator(row.item);
+    if (owned && row.item.sourceCoordinatorId !== input.recipientId) return changed("owner-changed");
     const target=await prepare(row.item);
     const currentSource=current();
     if (currentSource.unavailable) return {status:"unavailable"};
     const latestRow=currentSource.row;
-    if (!target || !target.stillCurrent() || latestRow?.fingerprint!==input.fingerprint ||
-        latestRow.item.sourceCoordinatorId !== row.item.sourceCoordinatorId) return {status:"changed"};
+    if (!latestRow) return changed("removed");
+    if (latestRow.fingerprint!==input.fingerprint) return changed("revised");
+    if (latestRow.item.sourceCoordinatorId !== row.item.sourceCoordinatorId) return changed("owner-changed");
+    if (!target) return changed("recipient-missing");
+    if ("blocked" in target) return changed(target.blocked);
+    if (!target.stillCurrent()) return changed("recipient-changed");
     const records=this.recorded();
     if (!records) return {status:"unavailable"};
     const previous=records.get(version);
-    if (queuedId && (!previous?.queue || previous.queue.stopped || previous.messageId!==queuedId)) return {status:"changed"};
-    if (previous?.queue && previous.queue.owner!==row.item.sourceCoordinatorId) return {status:"changed"};
+    if (queuedId && (!previous?.queue || previous.queue.stopped || previous.queue.parallel==="held" || previous.messageId!==queuedId)) return changed("queue-stopped");
+    if (previous?.queue && previous.queue.owner!==row.item.sourceCoordinatorId) return changed("owner-changed");
     const photos=describePhotos(input.images);
-    const text=trackedReplyMessage(row.item,input);
-    const messageHash=createHash("sha256").update(text).digest("hex");
-    if (previous && (previous.recipientId!==input.recipientId || (previous.answer ?? "")!==(input.answer ?? "") ||
-        JSON.stringify(previous.photos ?? [])!==JSON.stringify(photos) || (previous.messageHash && previous.messageHash!==messageHash))) return {status:"changed"};
+    // While a reply to another revision of this card is still unconfirmed and holds the card, sending the same reply only
+    // checks it and a different reply waits. That reply is looked for with the session that took it, even after the card
+    // moved to another session. Once the hold ends, a new reply goes out and the earlier one stays unconfirmed.
+    const waiting=previous || checkedEarlier ? [] : [...records].filter(([,record])=>record.key===key && record.fingerprint!==input.fingerprint && record.pending && !record.queue);
+    for (const [earlierVersion,earlier] of waiting) {
+      const checked=await this.confirm(earlierVersion,earlier,check,input.recipientId);
+      // Once it arrived, the same reply closes only its own revision. A different reply answers the card as it is now.
+      if (checked.status==="sent") return sameContent(earlier,input,photos,row.item) ? checked : this.deliver(input,getScope,prepare,queuedId,check);
+      if (await holdsCard(earlier,check)) return sameReply(earlier,input,photos,row.item) ? checked : changed("earlier-unconfirmed");
+    }
+    // An earlier confirmation yielded to other receipts. Re-read the card, destination and file before writing.
+    if (waiting.length) return this.deliver(input,getScope,prepare,queuedId,check,true);
+    if (previous && !sameReply(previous,input,photos,row.item)) return changed("conflict");
+    // A retry repeats the recorded reply as it was written then, in the form of card context it was recorded with.
+    const envelope=trackedReplyMessage(row.item,previous ? {...input,answer:previous.answer} : input,previous ? previous.headerVersion ?? 1 : REPLY_HEADER_VERSION);
+    const answer=(previous ? previous.answer : input.answer) ?? "";
+    const answerHash=createHash("sha256").update(answer).digest("hex");
+    const envelopeHash=createHash("sha256").update(envelope).digest("hex");
+    if (previous?.messageHash && previous.messageHash!==answerHash && previous.messageHash!==envelopeHash) return changed("conflict");
+    const verbatim=previous?.messageHash===answerHash || ((!previous || previous.queue) && target.verbatim);
+    const text=verbatim ? answer : envelope;
+    const messageHash=verbatim ? answerHash : envelopeHash;
     if (previous && !previous.pending && !previous.queue) return {status:"sent"};
-    if (previous?.queue && !queuedId) return {status:previous.queue.stopped ? "changed" : "queued",queueId:previous.messageId};
+    if (previous?.queue && !queuedId) return previous.queue.stopped ? changed("queue-stopped") : {status:"queued",queueId:previous.messageId};
     const messageId=previous?.messageId ?? (photos.length ? boardPhotoMessageId(randomUUID()) : randomUUID());
-    const receipt:Receipt=previous ?? {origin:trackedReplyOrigin(row.item,input),messageHash,...(photos.length ? {photos} : {}),title:row.item.title,coordinator:row.item.where==="human" || row.item.where==="manager",key,fingerprint:input.fingerprint,at:new Date().toISOString(),answer:input.answer,recipientId:input.recipientId,messageId,pending:true};
+    const receipt:Receipt=previous ?? {origin:trackedReplyOrigin(row.item,input),messageHash,headerVersion:REPLY_HEADER_VERSION,...(photos.length ? {photos} : {}),title:row.item.title,coordinator:fallback || row.item.where==="human" || row.item.where==="manager",key,fingerprint:input.fingerprint,at:new Date().toISOString(),answer:input.answer,recipientId:input.recipientId,messageId,pending:true};
     try {
       if (previous && !previous.queue) {
-        if (!(await target.accepted(previous.messageHash ? text : (input.answer ?? ""),messageId))) return {status:"unconfirmed"};
+        if (!(await target.accepted(messageId,sentAs(previous)))) return {status:"unconfirmed"};
       } else {
+        // The fallback takes a new reply only while the card's own session cannot. A reply it already took is still confirmed.
+        if (fallback && !target.redirectable?.()) return changed("recipient-changed");
         if (!target.ready) {
           if (previous?.queue) return {status:"queued"};
+          // A redirected reply is sent only while the person is watching it go.
+          if (fallback) return {status:"busy"};
           const {source,projectId,id,questionIndexes}=input;
           records.set(version,{...receipt,pending:false,queue:{source,projectId,id,questionIndexes,owner:row.item.sourceCoordinatorId,stopped:false}});
           const saved=saveLocalPhotos(this.photoDirectory,messageId,input.images ?? [],()=>this.save(records));
@@ -313,6 +425,7 @@ export class TrackedDecisionStore {
           catch { return {status:"unavailable"}; }
         }
         if (receipt.queue) receipt.at=new Date().toISOString();
+        receipt.messageHash=messageHash;
         delete receipt.queue;
         receipt.pending=true;
         records.set(version,receipt);
@@ -328,6 +441,26 @@ export class TrackedDecisionStore {
     return {status:this.save(latest) ? "sent" : "unconfirmed"};
   }
 
+  // Retrying an unconfirmed reply after its card changed only checks that reply. It is never sent again.
+  private async confirmEarlier(input:TrackedResolution, version:string, item:RoutedTrackedDecision, check:SentCheck):Promise<Attempt> {
+    const earlier=this.recorded()?.get(version);
+    if (!input.recipientId || !earlier || earlier.queue || !sameReply(earlier,input,describePhotos(input.images),item)) return changed("revised");
+    return earlier.pending ? this.confirm(version,earlier,check,input.recipientId) : {status:"sent",revision:earlier.fingerprint};
+  }
+
+  // Confirms a recorded reply with the session that took it, wherever the card goes now. Only its revision closes, and
+  // the result names that session when the board asked another.
+  private async confirm(version:string, receipt:Receipt, check:SentCheck, asked:string|undefined):Promise<Attempt> {
+    const {messageId,recipientId}=receipt;
+    if (!messageId || !recipientId) return {status:"unconfirmed"};
+    try { if (!(await check.arrived(recipientId,messageId,sentAs(receipt)))) return {status:"unconfirmed"}; }
+    catch { return {status:"unconfirmed"}; }
+    const latest=this.recorded(), recorded=latest?.get(version);
+    if (!latest || !recorded || recorded.messageId!==messageId) return {status:"unconfirmed"};
+    latest.set(version,{...recorded,pending:false});
+    return this.save(latest) ? {status:"sent",revision:recorded.fingerprint,...(recipientId!==asked ? {recipientId} : {})} : {status:"unconfirmed"};
+  }
+
   cancelQueued(input:z.output<typeof cancelQueuedReply.input>, scope:Set<string>) {
     if (!scope.size || (input.projectId && !scope.has(input.projectId))) return false;
     const version=receiptKey(trackedKey(input),input.fingerprint);
@@ -339,18 +472,51 @@ export class TrackedDecisionStore {
     return true;
   }
 
-  hasWaitingReplies(id?:string) {
-    const records=this.recorded();
-    return !!records && [...records.values()].some(record=>record.queue && !record.queue.stopped && (!id || record.recipientId===id));
+  queuedTarget(input:QueueAction, scope:Set<string>) {
+    const card=input.card;
+    if (card.kind!=="ledger" || !scope.size || (card.projectId && !scope.has(card.projectId))) return;
+    const key=trackedKey(card), version=receiptKey(key,card.fingerprint);
+    const records=this.recorded(), record=records?.get(version);
+    if (!records || !record?.queue || record.messageId!==input.messageId || !record.recipientId) return;
+    const row=this.load(scope).rows.get(key);
+    if (!row || row.historyUnavailable || row.fingerprint!==card.fingerprint || row.item.sourceCoordinatorId!==record.queue.owner) return;
+    return {records,record,row,recipientId:record.recipientId};
   }
 
-  async resumeQueued(getScope:()=>Set<string>,prepare:(row:RoutedTrackedDecision,target:string)=>Promise<PendingDelivery|null>,recipientId?:string) {
+  control(input:QueueAction,scope:Set<string>, provider:string | null | undefined, minutes:number) {
+    const target=this.queuedTarget(input,scope);
+    if (!target) return;
+    const {records,record,row,recipientId}=target, queue=record.queue!;
+    if (!canChangeQueue({...queue,at:record.at},input.action,provider,minutes)) return;
+    const request={title:row.item.title,recipientId,answer:record.answer,images:[] as WorkImage[]};
+    if (input.action==="parallel") {
+      for (const [index,ref] of (record.photos ?? []).entries()) {
+        const image=readLocalPhoto(this.photoDirectory,input.messageId,index,ref);
+        if (!image) return;
+        request.images.push(image);
+      }
+    }
+    if (input.action==="cancel") {
+      if (input.card.kind!=="ledger" || !this.cancelQueued({...input.card,messageId:input.messageId},scope)) return;
+    } else {
+      queue.parallel=input.action==="parallel" ? "held" : "resumed";
+      if (!this.save(records)) return;
+    }
+    return request;
+  }
+
+  hasWaitingReplies(id?:string) {
+    const records=this.recorded();
+    return !!records && [...records.values()].some(record=>record.queue && !record.queue.stopped && record.queue.parallel!=="held" && (!id || record.recipientId===id));
+  }
+
+  async resumeQueued(getScope:()=>Set<string>,prepare:(row:RoutedTrackedDecision,target:string)=>Promise<Prepared>,recipientId?:string) {
     const records=this.recorded();
     if (!records) return false;
     const waiting=new Map<string,[string,Receipt][]>();
     for (const entry of records) {
       const {queue,recipientId:id}=entry[1];
-      if (!queue || queue.stopped || !id || (recipientId && recipientId!==id)) continue;
+      if (!queue || queue.stopped || queue.parallel==="held" || !id || (recipientId && recipientId!==id)) continue;
       const group=waiting.get(id) ?? [];
       group.push(entry);
       waiting.set(id,group);
@@ -376,18 +542,18 @@ export class TrackedDecisionStore {
     return results.some(Boolean);
   }
 
-  private async resumeOne(getScope:()=>Set<string>,prepare:(row:RoutedTrackedDecision,id:string)=>Promise<PendingDelivery|null>,
-    version:string,record:Receipt,id:string):Promise<Attempt["status"]|"stopped"> {
+  private async resumeOne(getScope:()=>Set<string>,prepare:(row:RoutedTrackedDecision,id:string)=>Promise<Prepared>,
+    version:string,record:Receipt,id:string):Promise<Attempt["status"]|"stopped"|"waiting-for-idle"> {
     const queue=record.queue!, messageId=record.messageId!;
     const scope=getScope();
     const visible=scope.size>0 && (!queue.projectId || scope.has(queue.projectId));
     const source=visible ? this.load(scope) : undefined;
-    if (source?.status==="unavailable" || source?.status==="invalid" || (source?.status==="partial" && !source.rows.has(record.key))) return "unavailable";
     const row=source?.rows.get(record.key);
+    if (source?.status==="unavailable" || source?.status==="invalid" || row?.historyUnavailable || (source?.status==="partial" && !row)) return "unavailable";
     if (row && row.fingerprint===record.fingerprint && row.item.sourceCoordinatorId===queue.owner) {
       const target=await prepare(row.item,id);
-      if (target && target.stillCurrent()) {
-        if (!target.ready) return "queued";
+      if (target && !("blocked" in target) && target.stillCurrent()) {
+        if (!target.ready) return row.item.deliverWhenIdle ? "waiting-for-idle" : "queued";
         const images:WorkImage[]=[];
         for (const [index,photo] of (record.photos ?? []).entries()) {
           const image=readLocalPhoto(this.photoDirectory,messageId,index,photo);
@@ -403,7 +569,7 @@ export class TrackedDecisionStore {
       }
     }
     const latest=this.recorded(), current=latest?.get(version);
-    if (latest && current?.queue && current.messageId===messageId) {
+    if (latest && current?.queue && current.queue.parallel!=="held" && current.messageId===messageId) {
       current.queue.stopped=true;
       if(this.save(latest)) {
         removeLocalPhotos(this.photoDirectory,messageId,record.photos?.length ?? 0);
@@ -414,7 +580,8 @@ export class TrackedDecisionStore {
   }
 
   register(server:PluginServerContext,getScope:()=>Set<string>,onChange?:()=>void,
-    prepare?: (row:RoutedTrackedDecision, target:string, ctx:import("@getpaseo/plugin/server").PluginHandlerContext)=>Promise<PendingDelivery|null>) {
+    prepare?: (row:RoutedTrackedDecision, target:string, ctx:import("@getpaseo/plugin/server").PluginHandlerContext, route?:TrackedResolution["route"])=>Promise<Prepared>,
+    sentTo?: (ctx:import("@getpaseo/plugin/server").PluginHandlerContext)=>SentCheck) {
     server.handle(cancelQueuedReply,input=>{
       const canceled=this.cancelQueued(input,getScope());
       if (canceled) onChange?.();
@@ -423,18 +590,20 @@ export class TrackedDecisionStore {
     server.handle(readReplyPhoto,({key,index})=>({image:this.readPhoto(key,index,getScope())}));
     server.handle(resolveTrackedDecision,async (input,ctx)=>{
       const result=input.recipientId && prepare
-        ? await this.deliver(input,getScope,row=>prepare(row,input.recipientId!,ctx))
+        ? await this.deliver(input,getScope,row=>prepare(row,input.recipientId!,ctx,input.route),undefined,sentTo?.(ctx))
         : this.resolve(input,getScope);
       // Close the window where the ready event fired after the live check but
       // before the queue was persisted. Re-read the receipt using its same ID.
       if (result.status==="queued" && prepare && input.recipientId) {
         await this.resumeQueued(getScope,(row,target)=>prepare(row,target,ctx),input.recipientId);
         const receipt=this.recorded()?.get(receiptKey(trackedKey(input),input.fingerprint));
-        if (!receipt || receipt.messageId!==result.queueId || receipt.queue?.stopped) result.status="changed";
+        if (!receipt || receipt.messageId!==result.queueId || receipt.queue?.stopped) Object.assign(result,changed("queue-stopped"));
         else if (!receipt.queue) result.status=receipt.pending ? "unconfirmed" : "sent";
       }
       if(result.status==="closed" || result.status==="sent" || result.status==="queued")onChange?.();
-      return {status:result.status};
+      const sent=result.status==="sent";
+      return {status:result.status, ...(result.reason ? {reason:result.reason} : {}), ...(sent && result.revision ? {revision:result.revision} : {}),
+        ...(sent && result.recipientId ? {recipientId:result.recipientId} : {})};
     });
     return async (ctx:import("@getpaseo/plugin/server").PluginHandlerContext,id?:string)=>{
       if (prepare && await this.resumeQueued(getScope,(row,target)=>prepare(row,target,ctx),id)) onChange?.();

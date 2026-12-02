@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { queueView } from "./busy-delivery";
 import { decisionSchema } from "./decision-actions";
 import { pullRequestViewSchema } from "./prs";
 import { trackedDecisionViewSchema } from "./tracked-decisions";
@@ -8,6 +9,9 @@ import { factSchema } from "./board-facts";
 import { clarificationEntry } from "./clarifications";
 import { replyEntry } from "./reply-history";
 import { workspacePullSchema } from "./workspace-pull";
+import { coordinatorReachSchema } from "./coordinator-reach";
+import { coordinatorToolsSchema } from "./coordinator-tools";
+import { assignmentLocation, assignmentNotice } from "./dispatch-hosts";
 
 const sessionId = z.string().min(1).max(256);
 const noteKind = z.enum(["question", "review", "done", "clear"]);
@@ -19,10 +23,14 @@ const session = z.object({
   projectTitle: z.string(),
   workspaceTitle: z.string(),
   workspacePull: workspacePullSchema.optional(),
+  serverId: z.string().optional(),
+  assignment: assignmentLocation.optional(),
   sourceProjectId: z.string().optional(),
   sourceProjectTitle: z.string().optional(),
   model: z.string().nullable(),
   provider: z.string().nullable().optional(),
+  // The implementation a profile session runs on (Claude Code, Codex), when it differs from `provider`.
+  runtime: z.string().optional(),
   reporting: z.boolean().optional(),
   status: z.string().optional(),
   evidenceId: z.string().optional(),
@@ -33,6 +41,25 @@ const session = z.object({
   permissionVersion: z.string().optional(),
   decisionRequestedAt: z.string().optional(),
   activityAt: z.string().optional(),
+  waitingSince: z.string().optional(),
+  // The open question the board found in the session's conversation, kept until something shows it was handled.
+  // `later` counts the session's messages since. `maybeAnswered`: the person wrote something else to the session after it.
+  // `ended`: the session ended or the board cannot find it. `older`: earlier questions of the session still open.
+  keptQuestion: z.object({
+    key: z.string().min(1).max(64), later: z.number().int().min(0),
+    maybeAnswered: z.literal(true).optional(), ended: z.literal(true).optional(),
+    // The person's done note on the session already closed an earlier question, so it does not hide this one.
+    noteSpent: z.literal(true).optional(),
+    // The coordinator judged that the question still needs the person, and why.
+    // With a needed verdict, what the person is to do: the coordinator's todo, or the question's first line.
+    verdict: z.literal("needed").optional(), verdictTodo: z.string().max(80).optional(), verdictEvidence: z.string().max(2000).optional(),
+    // Every other open question of the session. The card folds those past the first 10; none is cut.
+    older: z.array(z.object({ key: z.string().min(1).max(64), question: z.string().max(340), askedAt: z.string().optional() })).optional(),
+  }).optional(),
+  lastSummary: z.string().max(400).optional(),
+  lastMessage: z.string().max(4000).optional(),
+  lastMessageTruncated: z.literal(true).optional(),
+  needsCoordinator: z.literal(true).optional(),
   lane: z.enum(["human", "running", "review", "idle", "unknown"]),
   detail: z.string(),
 });
@@ -59,8 +86,12 @@ export const boardSnapshot = defineRpc({
   name: "board.snapshot",
   input: z.object({ fresh: z.boolean().optional() }),
   output: z.object({ sessions: z.array(session), notes: z.record(z.string(), noteSchema),
-    projects: z.array(z.object({ id: z.string(), title: z.string(), path: z.string(), selected: z.boolean() })),
-    coordinator: sessionId.nullable(), clarifications:z.array(clarificationEntry).optional(), replyHistory: z.array(replyEntry).optional(), trackedDecisions: trackedDecisionViewSchema.optional(), pullRequests: pullRequestViewSchema.optional() }),
+    // Selected projects that open the same folder on disk share `rootKey`.
+    projects: z.array(z.object({ id: z.string(), title: z.string(), path: z.string(), selected: z.boolean(),
+      rootKey: z.string().optional(), temporary: z.boolean().optional(), operating: z.boolean().optional(), operatingActive: z.boolean().optional(), missing: z.literal(true).optional() })),
+    queuedConversations:z.array(queueView.extend({projectId:z.string(),sessionId:z.string(),version:z.string(),title:z.string()})).optional(),
+    coordinator: sessionId.nullable(), coordinatorReach: coordinatorReachSchema.optional(), coordinatorTools: coordinatorToolsSchema.optional(), lastDigestAt: z.iso.datetime().optional(), clarifications:z.array(clarificationEntry).optional(), replyHistory: z.array(replyEntry).optional(), trackedDecisions: trackedDecisionViewSchema.optional(), pullRequests: pullRequestViewSchema.optional(),
+    assignmentNotice: assignmentNotice.optional() }),
 });
 export const boardDecisionCount = defineRpc({
   name: "board.decision-count", input: z.strictObject({}),

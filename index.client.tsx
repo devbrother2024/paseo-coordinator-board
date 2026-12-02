@@ -11,6 +11,8 @@ import { BoardView } from "./client/board";
 import { NoteEditor } from "./client/note-editor";
 import { SessionPhotoMessage } from "./client/session-photos";
 import { boardPhotoMessageSchema, isBoardPhotoMessage } from "./shared/session-photos";
+import { BoardReplyMessageView, ChatQuestionMessage } from "./client/chat-question";
+import { BOARD_REPLY_KIND, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, chatQuestionItem, chatQuestionSchema } from "./shared/chat-question";
 import type { NoteInput, Snapshot } from "./client/model";
 
 function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
@@ -89,7 +91,9 @@ function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
       changing={changing} coordinator={snapshot?.coordinator}
       onProject={(projectId, enabled) => void updateScope({kind: "project", projectId, enabled})}
       onCoordinator={sessionId => void updateScope({kind: "coordinator", sessionId})}
-      onRefresh={() => void refresh()} onOpen={navigation ? (id) => navigation.openAgent({ agentId: id, serverId: host.id }) : undefined} onEdit={setEditing} />
+      onRefresh={() => void refresh()} onOpen={navigation ? id => navigation.openAgent({
+        agentId: id, serverId: snapshot?.sessions.find(row => row.id === id)?.serverId ?? host.id,
+      }) : undefined} onEdit={setEditing} />
     {session && <NoteEditor key={session.id} session={session} note={snapshot?.notes[session.id]} theme={theme}
       onClose={() => setEditing(null)} onSave={onSave}
       onSetReporting={async (enabled) => { const result = await changeReporting({ sessionId: session.id, enabled }); await refresh(); return result.ok; }} />}
@@ -124,11 +128,26 @@ export default function contribute(client: PluginClientContext): () => void {
     id: "session-photos", query: { itemType: "user_message" },
     transform({ item }) {
       const messageId = item.clientMessageId ?? item.messageId;
-      if (!messageId || !isBoardPhotoMessage(messageId)) return;
+      // A board reply without photos shows the person's words without the board's context.
+      if (!messageId || !isBoardPhotoMessage(messageId)) return boardReplyItem(item.text);
       return { items: [{ type: "plugin", kind: "session-photos", version: 1, data: { messageId, text: item.text } }] };
     },
   });
+  // A session message ending in a question block shows its options in the session's own conversation too.
+  const removeQuestionRenderer = client.addTimelineRenderer({
+    kind: CHAT_QUESTION_KIND, version: 1, schema: chatQuestionSchema, Component: ChatQuestionMessage,
+  });
+  const removeQuestionTransformer = client.addTimelineTransformer({
+    id: "board-question-message", query: { itemType: "assistant_message" },
+    transform: ({ item, phase }) => chatQuestionItem(item.text, phase),
+  });
+  const removeReplyRenderer = client.addTimelineRenderer({
+    kind: BOARD_REPLY_KIND, version: 1, schema: boardReplyMessageSchema, Component: BoardReplyMessageView,
+  });
   return () => {
+    removeReplyRenderer();
+    removeQuestionTransformer();
+    removeQuestionRenderer();
     removePhotoTransformer();
     removePhotoRenderer();
     removeSidebarItem();

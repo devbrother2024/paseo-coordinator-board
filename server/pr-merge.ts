@@ -173,14 +173,15 @@ function readiness(repo: Repo, methods: MergeMethod[]): MergeReason {
   if (p.isDraft) return "draft";
   if (p.mergeable === "CONFLICTING" || p.mergeStateStatus === "DIRTY") return "conflict";
   if (p.reviewDecision === "CHANGES_REQUESTED") return "changes-requested";
-  if (p.reviewDecision === "REVIEW_REQUIRED") return "blocked";
+  if (p.reviewDecision === "REVIEW_REQUIRED") return "review-required";
   if (p.statusCheckRollup) {
     const { state } = p.statusCheckRollup;
     if (state === "FAILURE" || state === "ERROR") return "checks-failed";
     if (state === "PENDING" || state === "EXPECTED") return "checks-pending";
     if (state !== "SUCCESS") return "unknown";
   }
-  if (p.mergeStateStatus !== "CLEAN") return p.mergeStateStatus === "UNKNOWN" ? "unknown" : "blocked";
+  if (p.mergeStateStatus === "UNKNOWN" || p.mergeable === "UNKNOWN") return "computing";
+  if (p.mergeStateStatus !== "CLEAN") return "blocked";
   if (p.mergeable !== "MERGEABLE" || (p.reviewDecision !== null && p.reviewDecision !== "APPROVED"))
     return "unknown";
   if (
@@ -291,6 +292,8 @@ export class PullMerges {
     private readonly now: () => number,
     private readonly invalidate: (repo: string) => void,
     private readonly record: (entry: PullMergeActivity) => void,
+    // Whether the person asked for changes on this head instead of merging. The board then does not merge it.
+    private readonly held: (target: MergeTarget, headSha: string) => boolean = () => false,
   ) {}
 
   private recordMerge(target: MergeTarget, title: string, status: "merged" | "already-merged", mergeSha: string | null) {
@@ -305,7 +308,7 @@ export class PullMerges {
     }
   }
 
-  async preview(target: MergeTarget, scope: () => Promise<() => boolean>): Promise<MergePreview> {
+  async preview(target: MergeTarget, scope: () => Promise<() => boolean>, expectedHeadSha?: string): Promise<MergePreview> {
     let current: () => boolean;
     try {
       current = await scope();
@@ -321,6 +324,11 @@ export class PullMerges {
     }
     if (!current()) return blank("scope");
     const result = view(state);
+    // The board raised this card for the head the coordinator checked. A newer head needs a new review.
+    if (expectedHeadSha && result.status === "ready" && result.headSha !== expectedHeadSha) {
+      this.invalidate(target.repo);
+      return { ...result, status: "blocked", reason: "changed" };
+    }
     if (result.status !== "ready") {
       if (result.status === "merged") {
         this.recordMerge(target, result.title, "already-merged", state.repo.pullRequest.mergeCommit?.oid ?? null);
@@ -328,6 +336,8 @@ export class PullMerges {
       this.invalidate(target.repo);
       return result;
     }
+    // A card still showing Merge on board elsewhere must not merge a head the person asked to change.
+    if (this.held(target, result.headSha)) return { ...result, status: "blocked", reason: "change-requested", token: null };
     for (const [key, v] of this.vouchers) if (v.expires <= this.now() && !v.attempt) this.vouchers.delete(key);
     if (this.vouchers.size >= 512) return { ...result, status: "blocked", reason: "unavailable" };
     const token = randomUUID();
@@ -399,10 +409,13 @@ export class PullMerges {
       return outcome("changed", "changed");
     if (live.status === "merged") return outcome("already-merged", "merged", pull.mergeCommit?.oid);
     if (live.status !== "ready") return outcome("blocked", live.reason);
-    if (fingerprint(state, live) !== v.fingerprint || !live.methods.includes(request.method))
-      return outcome("changed", "changed");
+    if (!live.methods.includes(request.method)) return outcome("changed", "changed");
+    // Same head, but the base tip or another detail moved (often another merge). The board reads a new preview.
+    if (fingerprint(state, live) !== v.fingerprint) return outcome("changed", "outdated");
     // An ambiguous mutation never gets re-sent by retrying the same confirmation button.
     if (v.submitted) return outcome("unconfirmed", "unconfirmed");
+    // A change request sent after the preview opened stops the merge as well.
+    if (this.held(request, v.head)) return outcome("blocked", "change-requested");
     // The confirmed checkout was resolved before this fresh GitHub read. Do not wait
     // for another remote request between the final local scope check and submission.
     if (v.expires <= this.now()) return outcome("changed", "expired");

@@ -1,60 +1,32 @@
-import { restoreClarifiedDecision } from "./clarifications";
+import { applyDoneNotes, decorateDecision, restoreClarifiedDecision } from "./session-decisions";
+import { mainQuestion, questionContext } from "./open-questions";
+import { foldHandledQueuedReplies, handledQueuedReplies } from "./skipped-replies";
 import { join } from "node:path";
 import { SessionPhotoStore } from "./session-photos";
-import { describePhotos, photoReceiptId } from "./reply-photos";
+import { describePhotos, photoReceiptId, saveLocalPhotos, readLocalPhoto, removeLocalPhotos } from "./reply-photos";
 import { sessionReplyMessage } from "./decision-message";
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { Decision, DecisionInput } from "../shared/decision-actions";
-import type { Note, SessionRow } from "../shared/contract";
-import { classify, ConversationReader, lastConversationQuestion, type Evidence } from "./conversation";
+import { changedDecisionMessage as changed, type DecisionInput } from "../shared/decision-actions";
+import type { SessionRow } from "../shared/contract";
+import { canChangeQueue, type QueueAction } from "../shared/busy-delivery";
+import type { WorkImage } from "../shared/work-images";
+import { classify, ConversationReader, scanOf } from "./conversation";
 import { isCurrentMembership, managedSessions } from "./session-links";
-import { canReceiveBoardInput, discoverSessions } from "./discovery";
+import { canReceiveBoardInput } from "./discovery";
+import { discoverBoardSessions } from "./board-sessions";
+import { withAssignmentHost } from "./host-assignment";
 import type { NoteStore } from "./notes";
 import { verifiedBoardFact } from "./board-facts";
 import { isManagedCoordinator, type Preferences, type PreferenceStore } from "./preferences";
 
+export { decorateDecision } from "./session-decisions";
+
 type Sdk = PluginHandlerContext["paseo"];
-type Receipt = { ok: true; recipientId: string; messageId: string };
-const changed = "결정 카드 또는 수신자가 바뀌었습니다. 보드를 새로 고쳐 주세요.";
+type Receipt = { ok: true; queued?:true; recipientId: string; messageId: string };
+const waiting = "예약이 변경되었습니다. / The queued reply changed.";
 const blocked = "이 세션의 현재 상태에서는 보낼 수 없습니다. 원래 세션에서 권한 요청과 작업 상태를 확인하세요.";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-
-export function decorateDecision(row: SessionRow, note: Note | undefined, prefs: Preferences, evidence?: Evidence) {
-  const answer = prefs.answers[row.id];
-  const noteQuestion = note?.kind === "question";
-  const answeredNote = noteQuestion && answer?.noteRevision === note.revision;
-  const dismissed = row.evidenceId && row.evidenceId === note?.evidenceId && note.origin === "person" && note.kind !== "question";
-  let content: Omit<Decision, "version">;
-  if (row.nativePending) {
-    content = { source: "permission", question: row.detail };
-  } else if (row.status === "idle" && row.evidenceId && !dismissed && row.lane === "human") {
-    const judgment = prefs.judgments[row.id];
-    const structured = judgment?.kind === "question" && judgment.evidenceId === row.evidenceId && judgment.projectId === row.projectId;
-    content = structured
-      ? { ...judgment.content, source: "coordinator", question: judgment.content?.question || judgment.text }
-      : { source: "conversation", question: row.detail.replace(/^세션의 확인 요청 · /, "") };
-  } else if (noteQuestion && !answeredNote && row.status === "idle" && row.evidenceId) {
-    content = { source: note.origin === "agent" ? "agent-note" : "person-note", question: note.text };
-  } else {
-    if (answeredNote && !row.nativePending) row.decisionAnswered = true;
-    return;
-  }
-  const version = hash([row.projectId, row.id, row.nativePending ? row.permissionVersion : row.evidenceId, note?.revision ?? 0, content]);
-  if (content.source !== "permission" && answer?.version === version) {
-    row.decisionAnswered = true;
-    row.lane = "review";
-    row.detail = "답장을 보냈습니다. 담당 세션의 결과를 기다립니다.";
-  } else {
-    row.decision = { ...content, version };
-    if (content.source === "conversation" && evidence) {
-      const excerpt = lastConversationQuestion(evidence, row.id === prefs.coordinator);
-      if (excerpt?.question === content.question && excerpt.markdown !== content.question) {
-        row.decision.questionMarkdown = excerpt.markdown;
-      }
-    }
-  }
-}
 
 function requireScope(scope: Preferences, input: DecisionInput) {
   const recipient = input.action === "coordinate" ? scope.coordinator : input.sessionId;
@@ -69,25 +41,32 @@ function messageUuid(key: string) {
 export class DecisionSender {
   private active = new Map<string, { fingerprint: string; result: Promise<Receipt> }>();
   private sendingCards = new Set<string>();
+  private queuePhotos:string;
   private sessionPhotos: SessionPhotoStore;
   constructor(private store: PreferenceStore, private notes: NoteStore, private reader: ConversationReader) {
+    this.queuePhotos = join(store.directory,"queued-conversation-photos");
     this.sessionPhotos = new SessionPhotoStore(join(store.directory, "session-photos"));
   }
 
   send(paseo: Sdk, input: DecisionInput): Promise<Receipt> {
+    return this.run(paseo,input);
+  }
+
+  private run(paseo:Sdk, input:DecisionInput, queuedId?:string, inspectOnly=false):Promise<Receipt> {
     const messageId = messageUuid(input.requestKey);
     const photos = describePhotos(input.images);
     const content = [input.projectId, input.sessionId, input.recipientId, input.version, input.action, input.text];
     // Keep text-only keys compatible with receipts written before photo support.
     const fingerprint = hash(photos.length ? [...content, photos] : content);
     const running = this.active.get(messageId);
+    if (running && inspectOnly) throw Error(waiting);
     if (running) {
       if (running.fingerprint === fingerprint) return running.result;
       return Promise.reject(Error("같은 전송 키로 다른 답을 보낼 수 없습니다."));
     }
     if (this.sendingCards.has(input.sessionId)) return Promise.reject(Error("이 카드의 이전 전송을 확인하고 있습니다."));
     this.sendingCards.add(input.sessionId);
-    const result = this.deliver(paseo, input, messageId, fingerprint).finally(() => {
+    const result = this.deliver(paseo, input, messageId, fingerprint, queuedId, inspectOnly).finally(() => {
       this.active.delete(messageId);
       this.sendingCards.delete(input.sessionId);
     });
@@ -95,11 +74,16 @@ export class DecisionSender {
     return result;
   }
 
-  private async deliver(paseo: Sdk, input: DecisionInput, messageId: string, fingerprint: string): Promise<Receipt> {
+  private async deliver(paseo: Sdk, input: DecisionInput, messageId: string, fingerprint: string, queuedId?:string, inspectOnly=false): Promise<Receipt> {
     const scope = this.store.read();
     requireScope(scope, input);
     messageId = photoReceiptId(messageId, !!input.images?.length, scope.decisionReceipts);
     const requestId = messageId;
+    const queued = Object.entries(scope.queuedDecisions).find(([id,q]) => id === messageId ||
+      (q.input.sessionId === input.sessionId && q.input.version === input.version));
+    if (queued && queued[1].fingerprint !== fingerprint) throw Error(waiting);
+    if (queuedId && (queued?.[0] !== queuedId || queued[1].stopped || queued[1].parallel === "held")) throw Error(waiting);
+    if (queued && !queuedId) return {ok:true,queued:true,messageId:queued[0],recipientId:input.recipientId};
     let earlier = scope.decisionReceipts[messageId];
     if (!earlier) {
       const previous = Object.entries(scope.decisionReceipts).find(([, saved]) =>
@@ -112,13 +96,22 @@ export class DecisionSender {
     }
     messageId = earlier?.messageId ?? messageId;
     const receipt: Receipt = { ok: true, recipientId: input.recipientId, messageId };
-    const recipient = paseo.agents.ref(input.recipientId);
-    const rows = await discoverSessions(paseo);
+    const rows = await discoverBoardSessions(paseo, this.store, new Set([input.sessionId, input.recipientId]));
     const managed = managedSessions(rows, this.store.read());
     const row = managed.find(r => r.id === input.sessionId && r.projectId === input.projectId);
     const destination = managed.find(r => r.id === input.recipientId) ??
       (isManagedCoordinator(scope, input.recipientId) ? rows.find(r => r.id === input.recipientId) : undefined);
     if (!row || !destination) throw Error(changed);
+    return withAssignmentHost(paseo, destination.serverId, sdk =>
+      this.deliverTo(paseo, sdk, row, destination, scope, input, receipt, requestId, fingerprint, earlier, queuedId, inspectOnly));
+  }
+
+  private async deliverTo(paseo: Sdk, sdk: Sdk, row: SessionRow, destination: SessionRow, scope: Preferences,
+    input: DecisionInput, receipt: Receipt, requestId: string, fingerprint: string,
+    earlier?: Preferences["decisionReceipts"][string], queuedId?:string, inspectOnly=false,
+  ): Promise<Receipt> {
+    const { messageId } = receipt;
+    const recipient = sdk.agents.ref(input.recipientId);
     if (earlier) {
       if (earlier.fingerprint !== fingerprint) throw Error("같은 전송 키로 다른 답을 보낼 수 없습니다.");
       if (earlier.status === "sent") {
@@ -140,40 +133,95 @@ export class DecisionSender {
       return receipt;
     }
 
-    if (row.nativePending || row.status !== "idle") throw Error(blocked);
+    const activeReply = row.status === "running" && input.action === "reply" && row.id === destination.id;
+    if (queuedId && (row.status==="closed" || row.status==="error")) throw Error(changed);
+    if (row.nativePending || (row.status !== "idle" && !activeReply)) throw Error(blocked);
     requireScope(this.store.read(), input);
-    const evidence = await this.reader.read(paseo, row, true);
+    const evidence = await this.reader.read(paseo, row, true, {openReply:activeReply});
     if (!evidence) throw Error(changed);
-    const latest = await Promise.all([...new Set([input.sessionId, input.recipientId])].map(async id => ({
-      id, agent: (await paseo.agents.ref(id).refresh())?.agent,
-    })));
+    const targets = row.id === destination.id ? [destination] : [row, destination];
+    const latest = await Promise.all(targets.map(target => {
+      const refresh = async (client: Sdk) => ({ id: target.id, agent: (await client.agents.ref(target.id).refresh())?.agent });
+      return target.serverId === destination.serverId ? refresh(sdk) : withAssignmentHost(paseo, target.serverId, refresh);
+    }));
     for (const { id, agent } of latest) {
-      if (!agent || agent.id !== id || agent.internal || agent.archivedAt || !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId)) throw Error(blocked);
+      if (!agent || agent.id !== id || agent.internal || agent.archivedAt) throw Error(changed);
+      const runningReply = activeReply && agent.status === "running" && agent.activeTurn &&
+        !agent.pendingPermissions.length && agent.attentionReason !== "permission" && agent.attentionReason !== "error";
+      if (!runningReply && !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId)) throw Error(blocked);
       if (id === input.sessionId && row.activityAt !== agent.updatedAt) throw Error(changed);
     }
     const note = this.notes.visible(new Set([row.id]))[row.id];
-    let text = "";
+    // Reconstruct the open card from fresh evidence with the same classification used when it was shown.
+    // The actual recipient state above still controls whether the reply can go out.
+    if (activeReply) row = {...row, status:"idle", lane:"idle", detail:""};
+    const current = this.store.read();
+    requireScope(current, input);
+    if (!isCurrentMembership(row, current) || (!isCurrentMembership(destination, current) && !isManagedCoordinator(current, destination.id))) throw Error(changed);
+    const prior = current.queuedDecisions[messageId];
+    if (queuedId && (!prior || prior.stopped || prior.parallel === "held" || prior.serverId !== (destination.serverId ?? null))) throw Error(waiting);
+    const judgment = current.judgments[row.id];
+    Object.assign(row, classify(evidence, row, judgment?.projectId === row.projectId ? judgment : undefined, row.id === current.coordinator,
+      questionContext(current, row.id)), { evidenceId: evidence.id });
+    // After classification, so a question still waiting for the person outranks a status report after it.
+    if (verifiedBoardFact(row, evidence, current, note)) throw Error(changed);
+    // As the snapshot does: a done note that already closed a question no longer hides the card it uncovered.
+    if (note) applyDoneNotes([row], { [row.id]: note }, current);
+    decorateDecision(row, note, current, evidence);
+    const found = row.decision;
+    restoreClarifiedDecision(row, note, current, evidence);
+    // A card restored from before a clarification is not the question the session's turn is about now.
+    const restored = row.decision !== found;
+    if (!row.decision || row.decision.source === "permission" || row.decision.version !== input.version) throw Error(changed);
+    const agent = latest.find(target => target.id === destination.id)!.agent!;
+    // A bare reply joins the session's current turn only while the card's question is its latest message and nothing came
+    // in after it. Otherwise the turn may be about something else: the reply waits for the turn to end and then goes
+    // with the card information that binds it to the question.
+    const asked = row.decision.source === "conversation" ? mainQuestion(scanOf(row)) : undefined;
+    const lastEvent = evidence.events?.at(-1);
+    const bare = !restored &&
+      (!asked || (!!asked.turn && lastEvent?.role === "assistant" && lastEvent.seq === asked.turn.seq && !evidence.laterInput));
+    const waitForTurn = activeReply && (!bare || !canReceiveBoardInput(agent,!row.decision.deliverWhenIdle));
+    // The question the shown card asks. A card restored from before a clarification asks the question it was saved with,
+    // not the newest one the session asked since: find that question among the open ones by its words. If it cannot be
+    // found, the receipt names no question the board knows, so the reply closes none (it stays open rather than closing
+    // the wrong one).
+    const answered = row.decision.source !== "conversation" ? undefined
+      : !restored ? row.keptQuestion?.key
+      : scanOf(row)?.open.findLast(item => item.question === row.decision!.question)?.key ?? "unmatched-restored-card";
+    const decision = row.decision;
+    if (inspectOnly && !waitForTurn) throw Error(waiting);
+    if (waitForTurn) {
+      if (!prior && !inspectOnly) {
+        const {images,...request} = input;
+        const entry = {input:request,at:new Date().toISOString(),title:decision.question,...(answered ? {question:answered} : {}),
+          fingerprint,serverId:destination.serverId ?? null,photos:describePhotos(images),stopped:false};
+        const saved = saveLocalPhotos(this.queuePhotos,messageId,images ?? [],()=>{
+          this.store.change(scope=>{scope.queuedDecisions[messageId]=entry;});
+          return true;
+        });
+        if (!saved) throw Error("예약 사진 저장 실패 / Could not save queued photos.");
+      }
+      return {...receipt,queued:true};
+    }
+    const text = (activeReply || queuedId) && bare ? input.text : sessionReplyMessage(row,input);
+    if (input.images?.length) this.sessionPhotos.save(input.recipientId, messageId, input.images);
     this.store.change(current => {
-      requireScope(current, input);
-      if (!isCurrentMembership(row, current) || (!isCurrentMembership(destination, current) && !isManagedCoordinator(current, destination.id))) throw Error(changed);
-      const judgment = current.judgments[row.id];
-      if (verifiedBoardFact(row, evidence, current, note)) throw Error(changed);
-      Object.assign(row, classify(evidence, row, judgment?.projectId === row.projectId ? judgment : undefined, row.id === current.coordinator), { evidenceId: evidence.id });
-      decorateDecision(row, note, current, evidence);
-      restoreClarifiedDecision(row, note, current, evidence);
-      if (!row.decision || row.decision.source === "permission" || row.decision.version !== input.version) throw Error(changed);
-      text = sessionReplyMessage(row,input);
-      if (input.images?.length) this.sessionPhotos.save(input.recipientId, messageId, input.images);
+      if (prior) delete current.queuedDecisions[messageId];
       current.decisionReceipts[messageId] = {
         ...(input.images?.length ? {messageId} : {}),
         messageHash:hash(text),
-        activity: { origin:{sessionId:row.id, cardId:row.id, revision:input.version, questions:[{id:input.version}]},
-          title: row.decision.question || row.title, at: new Date().toISOString(), projectId: input.projectId,
+        activity: { origin:{sessionId:row.id, sessionHost:row.serverId, sessionProjectId:row.serverId ? row.projectId : undefined,
+          cardId:row.id, revision:input.version, questions:[{id:input.version}]},
+          title: decision.question || row.title, at: new Date().toISOString(), projectId: input.projectId,
           ...(input.images?.length ? {imageCount:input.images.length} : {}),
           answer: input.text, recipientId: input.recipientId, coordinator: input.action === "coordinate" },
         fingerprint, sessionId: row.id, version: input.version, evidenceId: evidence.id, status: "pending", beforeAnswer: current.answers[row.id]?.version, ...(note?.kind === "question" ? { noteRevision: note.revision } : {}),
+        // The conversation question this reply answers. Its arrival closes that question and no other.
+        ...(answered ? { question: answered } : {}),
       };
     });
+    if (queuedId) removeLocalPhotos(this.queuePhotos,queuedId,input.images?.length ?? 0);
     try {
       await recipient.send(text, { messageId, activeTurnBehavior: "steer", ...(input.images?.length ? {images:input.images} : {}) });
     } catch {
@@ -181,6 +229,67 @@ export class DecisionSender {
     }
     this.finish(input, messageId);
     return receipt;
+  }
+
+  private queuedInput(id:string, entry:Preferences["queuedDecisions"][string]):DecisionInput {
+    const images:WorkImage[] = entry.photos.map((photo,index) => {
+      const image = readLocalPhoto(this.queuePhotos,id,index,photo);
+      if (!image) throw Error(changed);
+      return image;
+    });
+    return {...entry.input,...(images.length ? {images} : {})};
+  }
+
+  /** Folds queued replies whose question closed another way: not sent, kept in recent decisions as already handled. */
+  foldHandled(now = Date.now()) {
+    if (!handledQueuedReplies(this.store.read()).length) return new Set<string>();
+    let moved: { id: string; photos: number }[] = [];
+    this.store.change(scope => { moved = foldHandledQueuedReplies(scope, now); });
+    for (const { id, photos } of moved) removeLocalPhotos(this.queuePhotos, id, photos);
+    return new Set(moved.map(entry => entry.id));
+  }
+
+  hasWaiting(sessionId?:string) {
+    return Object.values(this.store.read().queuedDecisions).some(entry =>
+      !entry.stopped && entry.parallel !== "held" && (!sessionId || entry.input.sessionId === sessionId));
+  }
+
+  async resume(sdk:Sdk, sessionId?:string) {
+    for (const [id,entry] of Object.entries(this.store.read().queuedDecisions)) {
+      if (entry.stopped || entry.parallel === "held" || (sessionId && entry.input.sessionId !== sessionId)) continue;
+      try { await this.run(sdk,this.queuedInput(id,entry),id); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== changed) continue;
+        this.store.change(scope => {
+          const current = scope.queuedDecisions[id];
+          if (current && current.parallel !== "held") current.stopped = true;
+        });
+      }
+    }
+  }
+
+  async verifyQueue(sdk:Sdk,id:string) {
+    const entry = this.store.read().queuedDecisions[id];
+    if (!entry) return false;
+    await this.run(sdk,this.queuedInput(id,entry),id,true);
+    return true;
+  }
+
+  control(input:QueueAction, provider:string | null | undefined, minutes:number) {
+    const card = input.card;
+    if (card.kind !== "session") return;
+    const scope = this.store.read(), entry = scope.queuedDecisions[input.messageId];
+    if (!entry || !scope.projects.includes(card.projectId) || entry.input.projectId !== card.projectId ||
+        entry.input.sessionId !== card.sessionId || entry.input.version !== card.version) return;
+    if (!canChangeQueue(entry, input.action, provider, minutes)) return;
+    const request = {title:entry.title, recipientId:entry.input.recipientId, answer:entry.input.text,
+      images:input.action === "parallel" ? this.queuedInput(input.messageId,entry).images : undefined};
+    this.store.change(current => {
+      if (input.action === "cancel") delete current.queuedDecisions[input.messageId];
+      else current.queuedDecisions[input.messageId].parallel = input.action === "parallel" ? "held" : "resumed";
+    });
+    if (input.action === "cancel") removeLocalPhotos(this.queuePhotos,input.messageId,entry.photos.length);
+    return request;
   }
 
   private finish(input: DecisionInput, messageId: string, requestId = messageId) {

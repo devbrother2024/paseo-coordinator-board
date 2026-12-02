@@ -14,17 +14,25 @@ const row = { id: "worker", status: "idle", projectId: "p", projectTitle: "프�
 function page(items) { return { epoch: "a", entries: items.map(([type,text],i)=>({ item:{type,text}, seqEnd:i })),error:null }; }
 const question = ["assistant_message","확인해 주실 것\n두 번째 자막을 한 줄로 둘까요?"];
 const evidence = (...items) => excerpt(page(items));
+test("대화 발췌는 첫 줄의 네 칸 들여쓴 예시와 실제 대기 표식을 구분한다", () => {
+  const message = "deliverWhenIdle: true\nWhich layout?";
+  expect(evidence(["assistant_message", "    " + message]).deliverWhenIdle).toBeUndefined();
+  expect(evidence(["assistant_message", message]).deliverWhenIdle).toBe(true);
+});
+
 test("텍스트 요청과 근거를 보여주고, 후속 메시지는 대조 대상으로 둔다", () => {
   const e = evidence(question);
   expect(classify(e,row)).toMatchObject({lane:"human", detail:expect.stringContaining("두 번째 자막")});
-  expect(classify(evidence(question,["user_message","다른 작업 진행 상황은?" ]),row).lane).toBe("review");
+  // Something else from the person keeps the question open and says it may have been answered.
+  expect(classify(evidence(question,["user_message","다른 작업 진행 상황은?" ]),row)).toMatchObject({lane:"human",keptQuestion:{maybeAnswered:true}});
   expect(classify(evidence(["assistant_message","확인해 주실 것은 없습니다."]),row).lane).toBe("idle");
   expect(classify(evidence(["assistant_message","제가 다시 확인하겠습니다."]),row).lane).toBe("idle");
   expect(classify(evidence(["assistant_message","필요하시면 알려 주세요."]),row).lane).toBe("idle");
   expect(classify(evidence(["assistant_message","> 실행해 주세요\n검증했습니다."]),row).lane).toBe("idle");
   expect(classify(evidence(["reasoning","승인해 주세요"]),row).lane).toBe("idle");
   expect(classify(evidence(["tool_call","확인해 주실 것"]),row).lane).toBe("idle");
-  expect(classify(e,row,{kind:"review",text:"위임 범위로 해결",evidenceId:e.id}).lane).toBe("review");
+  // A coordinator judgment that no person is needed does not hide a question still waiting for the person.
+  expect(classify(e,row,{kind:"review",text:"위임 범위로 해결",evidenceId:e.id}).lane).toBe("human");
   expect(classify(e,row,{kind:"review",text:"옛 판단",evidenceId:"old"}).lane).toBe("human");
 });
 test("닫힌 세션을 깨우지 않고, 변경 시 다시 읽고, 한 세션 읽기 실패를 격리한다",async()=>{
@@ -117,4 +125,66 @@ test("the decision card preserves the original request Markdown and the existing
   decorateDecision(resolved, undefined, scope, seen);
   expect(resolved.decisionAnswered).toBe(true);
   expect(resolved.decision).toBeUndefined();
+});
+
+test("a message ending in a question block becomes a decision card with its options", () => {
+  const block = "```board-question\n" + JSON.stringify({ questions: [
+    { id: "Q1", text: "Where should the cache live?", options: [{ key: "A", text: "Memory", recommended: true }, { key: "B", text: "Disk" }] },
+  ], recommendedReply: "Go with A." }) + "\n```";
+  // No sentence asks for a decision: the block alone makes the card, titled by its first question.
+  const plain = evidence(["assistant_message", "I compared two places for the cache.\n\n" + block]);
+  expect(plain.turns.at(-1).text).toBe("I compared two places for the cache.");
+  const session = {...row, ...classify(plain,row), evidenceId:plain.id};
+  expect(session).toMatchObject({lane:"human", detail:"세션의 확인 요청 · Q1 · Where should the cache live?"});
+  decorateDecision(session, undefined, {judgments:{}, answers:{}}, plain);
+  expect(session.decision).toMatchObject({source:"conversation", question:"Q1 · Where should the cache live?", contextMarkdown:"I compared two places for the cache."});
+  expect(session.decision.block.questions[0].options.map(choice=>choice.text)).toEqual(["Memory","Disk"]);
+  expect(session.decision.block.recommendedReply).toBe("Go with A.");
+  expect(session.decision.choices).toBeUndefined();
+  expect(session.decision.missingLabels).toBeUndefined();
+  // A sentence that asks keeps its place as the title, and the block still carries the options.
+  const asked = evidence(["assistant_message", "두 곳을 비교했습니다.\n(A)와 (B) 중 어디에 둘지 정해 주세요.\n\n" + block]);
+  const both = {...row, ...classify(asked,row), evidenceId:asked.id};
+  decorateDecision(both, undefined, {judgments:{}, answers:{}}, asked);
+  expect(both.decision.question).toBe("(A)와 (B) 중 어디에 둘지 정해 주세요.");
+  expect(both.decision.block.questions).toHaveLength(1);
+  expect(both.decision.missingLabels).toBeUndefined();
+  // The block is display only: the card keeps the identity the conversation evidence gives it.
+  const legacy = {...row, ...classify(asked,row), evidenceId:asked.id};
+  decorateDecision(legacy, undefined, {judgments:{}, answers:{}});
+  expect(both.decision.version).toBe(legacy.decision.version);
+  // A message that is only a block still reads as a turn, and a later message from the person sends it to review.
+  const only = evidence(["assistant_message", block]);
+  expect(only.turns.at(-1).text).toBe("Where should the cache live?");
+  expect(classify(only,row).lane).toBe("human");
+  expect(classify(evidence(["assistant_message", block],["user_message","다른 작업은?"]),row)).toMatchObject({lane:"human",keptQuestion:{maybeAnswered:true}});
+  // Sources listed after the block do not hide it: the card keeps its options and the sources stay in the message.
+  const sourced = evidence(["assistant_message", "다음에 무엇을 할지 정해 주세요.\n\n" + block + "\n출처:\n- [A paper](https://example.com/a)"]);
+  expect(sourced.turns.at(-1).text).toBe("다음에 무엇을 할지 정해 주세요.\n\n출처:\n- [A paper](https://example.com/a)");
+  const cited = {...row, ...classify(sourced,row), evidenceId:sourced.id};
+  decorateDecision(cited, undefined, {judgments:{}, answers:{}}, sourced);
+  expect(cited.decision.block.questions[0].options.map(choice=>choice.text)).toEqual(["Memory","Disk"]);
+  expect(cited.decision.question + cited.decision.contextMarkdown).not.toContain("board-question");
+  // 2026-11-26: a coordinator judgment with labels only does not replace the block's options and reasons.
+  // As on the host, classify applies the judgment first: the row's detail becomes the judgment's text.
+  const judgment = {kind:"question", evidenceId:plain.id, projectId:row.projectId, text:"asked", requestedAt:"2026-11-26T13:46:42.416Z",
+    content:{question:"Where should the cache live?", recommendation:"Go with A.", options:[{label:"A · Memory (fast)", reply:"Go with A."}]}};
+  const judged = {...row, ...classify(plain,row,judgment), evidenceId:plain.id};
+  expect(judged.detail).toBe("코디네이터 판단 · asked");
+  decorateDecision(judged, undefined, {judgments:{[row.id]:judgment}, answers:{}}, plain);
+  expect(judged.decision).toMatchObject({source:"conversation", question:"Q1 · Where should the cache live?"});
+  expect(judged.decision.block.questions[0].options.map(choice=>choice.text)).toEqual(["Memory","Disk"]);
+  expect(judged.decision.options).toBeUndefined();
+  // Without a block the coordinator's structured judgment still shapes the card.
+  const prose = evidence(["assistant_message", "두 곳을 비교했습니다.\n(A)와 (B) 중 어디에 둘지 정해 주세요."]);
+  const proseJudgment = {kind:"question", evidenceId:prose.id, projectId:row.projectId, text:"asked", requestedAt:"2026-11-26T13:46:42.416Z",
+    content:{question:"어디에 둘까요?", options:[{label:"A · 메모리", reply:"A로 해 주세요."}]}};
+  const judgedProse = {...row, ...classify(prose,row,proseJudgment), evidenceId:prose.id};
+  decorateDecision(judgedProse, undefined, {judgments:{[row.id]:proseJudgment}, answers:{}}, prose);
+  expect(judgedProse.decision).toMatchObject({source:"coordinator", question:"어디에 둘까요?"});
+  // A broken block is not a card of its own, and the text stays as written.
+  const broken = evidence(["assistant_message", "I compared two places.\n\n```board-question\n{ nope\n```"]);
+  expect(broken.turns.at(-1).block).toBeUndefined();
+  expect(broken.turns.at(-1).text).toContain("{ nope");
+  expect(classify(broken,row).lane).toBe("idle");
 });

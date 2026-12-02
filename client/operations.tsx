@@ -1,9 +1,9 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { SendButton, SendTextInput } from "./send-input";
+import { AutoGrowInput } from "./auto-grow-input";
+import { SendButton } from "./send-input";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Text, useWindowDimensions, View } from "react-native";
+import { Text, View } from "react-native";
 import {
-  askDigest,
   operationState,
   requestWork,
   setupCoordinator,
@@ -19,10 +19,17 @@ import { setUsageRouting } from "../shared/usage-routing";
 import { UsageRouting } from "./usage-routing";
 import { ProviderSettings } from "./providers";
 import { FactReplyControls } from "./fact-reply-controls";
+import { MergeJudgmentControls } from "./merge-judgment-controls";
 import { CoordinatorPinControls } from "./coordinator-pin";
-import { RouteEditor, routeName, wrap } from "./route-editor";
+import { CoordinatorReplace } from "./coordinator-replace";
+import { RetiredCoordinator } from "./retired-coordinator";
+import { RouteEditor, routeName, wrap, type RoutingSave } from "./route-editor";
 import { useBoardLanguage } from "./language";
 import { explainEmptyRoute } from "./route-options";
+import { DigestFeedback, type CoordinatorAction, type DigestRequest } from "./digest-request";
+import { SentRequestHistory } from "./sent-requests";
+import { WorkPlacement } from "./dispatch-hosts";
+import type { TaskPlatform } from "../shared/host-assignment";
 
 type Props = {
   theme: Theme;
@@ -31,36 +38,35 @@ type Props = {
   configured: boolean;
   refreshBoard: () => void;
   openCoordinator?: (id: string) => void;
+  action: CoordinatorAction;
+  digest: DigestRequest;
 };
 
-export function OperationsPanel({ theme, settings, coordinator, configured, refreshBoard, openCoordinator }: Props) {
-  const { t, language } = useBoardLanguage();
+export function OperationsPanel({ theme, settings, coordinator, configured, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+  const { t, language, languageReady } = useBoardLanguage();
   const fetchState = useRpc(operationState),
     setup = useRpc(setupCoordinator),
     includeProvider = useRpc(setProviderInclusion),
     saveWorkerMode = useRpc(setWorkerMode),
     changeUsageRouting = useRpc(setUsageRouting),
     savePolicy = useRpc(updateRouting);
-  const sendWork = useRpc(requestWork),
-    sendDigest = useRpc(askDigest);
-  const [confirm, setConfirm] = useState(false);
+  const sendWork = useRpc(requestWork);
   const [data, setData] = useState<Operations | null>(null);
-  const [busy, setBusy] = useState(false),
-    [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState(""),
     [notice, setNotice] = useState("");
   const [text, setText] = useState("");
-  const [editorExpanded, setEditorExpanded] = useState(false);
-  const { height: windowHeight } = useWindowDimensions();
+  const [sendAttempts, setSendAttempts] = useState(0);
+  const [platform, setPlatform] = useState<TaskPlatform>();
+  const [host, setHost] = useState<string>();
   const photoDraft = usePhotoDraft();
   const hasRequest = Boolean(text.trim() || photoDraft.photos.length);
-  const sendRequest = { disabled: busy || !configured || !hasRequest || photoDraft.blocked, onPress: () => void post("work") };
+  const sendRequest = { disabled: busy || !configured || !hasRequest || photoDraft.blocked, onPress: () => void postWork() };
   const [inputFocused, setInputFocused] = useState(false);
-  const [feedbackArea, setFeedbackArea] = useState<"provider" | "routing" | "coordinator">("provider");
-  const pending = useRef(false),
-    live = useRef(false),
+  const [feedbackArea, setFeedbackArea] = useState<"provider" | "accounts" | "routing" | "coordinator">("provider");
+  const live = useRef(false),
     generation = useRef(0);
-  const delivery = useRef({ work: { payload: "", key: "" }, digest: { payload: "", key: "" } });
+  const delivery = useRef({ payload: "", key: "" });
   const fetchRef = useRef(fetchState);
   fetchRef.current = fetchState;
   const refresh = useCallback(async (clearError = true, setupPreview = false) => {
@@ -76,6 +82,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
         setData(result);
         if (clearError) setError("");
       }
+      return result;
     } catch (e) {
       if (live.current && token === generation.current) {
         setFeedbackArea("provider");
@@ -97,11 +104,11 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
     if (needsModels) void refresh(true, !settings);
   }, [needsModels, settings, refresh]);
   useEffect(() => {
-    setConfirm(false);
-    delivery.current = { work: { payload: "", key: "" }, digest: { payload: "", key: "" } };
+    delivery.current = { payload: "", key: "" };
+    setPlatform(undefined);
+    setHost(undefined);
   }, [coordinator]);
   useEffect(() => {
-    setConfirm(false);
     setNotice("");
     setError("");
   }, [settings, language]);
@@ -124,41 +131,54 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
       return null;
     } finally {
       pending.current = false;
-      if (live.current) setBusy(false);
+      setBusy(false);
     }
   }
-  async function post(kind: "digest" | "work") {
-    if (!coordinator || pending.current || (kind === "work" ? photoDraft.blocksSubmit() : photoDraft.readPending.current)) return;
+  // A routing change reports back to its own row. A refusal carries the latest stored revision so
+  // the row can tell a lost race from a rejected candidate.
+  async function saveRouting(input: Parameters<typeof savePolicy>[0]): Promise<RoutingSave> {
+    if (pending.current) return { ok: false, message: t("다른 설정을 저장하는 중입니다. 잠시 뒤 다시 시도해 주세요.", "Another setting is being saved. Try again in a moment."), revision: input.expectedRevision };
+    pending.current = true;
+    setBusy(true);
+    try {
+      let failure: string | null = null;
+      try { await savePolicy(input); } catch (e) { failure = e instanceof Error ? e.message : String(e); }
+      const latest = live.current ? await refresh(false) : undefined;
+      if (failure === null && live.current) refreshBoard();
+      return failure === null ? { ok: true } : { ok: false, message: failure, revision: latest?.revision ?? null };
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+  async function postWork() {
+    if (!coordinator || pending.current || photoDraft.blocksSubmit()) return;
     const images = photoDraft.latest.current;
     const message = text.trim();
-    if (kind === "work" && !message && !images.length) return;
-    const payload = JSON.stringify(kind === "digest" ? [coordinator, language] : [coordinator, message, images.map(photo => photo.id)]);
-    if (delivery.current[kind].payload !== payload)
-      delivery.current[kind] = {
-        payload,
-        key: "board-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
-      };
-    const input = { coordinator, requestKey: delivery.current[kind].key };
+    if (!message && !images.length) return;
+    const payload = JSON.stringify([coordinator, message, images.map(photo => photo.id), platform, host]);
+    if (delivery.current.payload !== payload) delivery.current = {
+      payload,
+      key: "board-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
+    };
     const receipt = await act(
       async () => {
-        const result = kind === "digest" ? await sendDigest({ ...input, language, handleBoardFacts: true })
-          : await sendWork({ ...input, text: message, ...(images.length > 0 && { images: images.map(photo => photo.image) }) });
+        const result = await sendWork({ coordinator, requestKey: delivery.current.key, text: message, platform, host,
+          ...(images.length > 0 && { images: images.map(photo => photo.image) }) });
         if (!result.ok) throw Error(t("전송을 확인하지 못했습니다. 다시 시도해 주세요.", "Delivery was not confirmed. Please retry."));
         return result;
       },
-      kind === "digest"
-        ? t("다이제스트를 요청했습니다. 코디네이터 세션에서 답을 확인하세요.", "Digest requested. Open the coordinator session to read the response.")
-        : images.length
-          ? t(`사진 ${images.length}장과 함께 코디네이터에게 요청을 보냈습니다.`, `Sent the request to the coordinator with ${images.length} photo${images.length === 1 ? "" : "s"}.`)
-          : t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments."),
+      images.length
+        ? t(`사진 ${images.length}장과 함께 코디네이터에게 요청을 보냈습니다.`, `Sent the request to the coordinator with ${images.length} photo${images.length === 1 ? "" : "s"}.`)
+        : t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments."),
     );
+    if (live.current) setSendAttempts(n => n + 1);
     if (receipt && live.current) {
-      delivery.current[kind] = { payload: "", key: "" };
-      if (kind === "work") {
-        setText("");
-        setEditorExpanded(false);
-        photoDraft.clear();
-      }
+      delivery.current = { payload: "", key: "" };
+      setText("");
+      setPlatform(undefined);
+      setHost(undefined);
+      photoDraft.clear();
     }
   }
   if (!settings && !configured && !coordinator) return null;
@@ -175,13 +195,12 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
   </>;
 
   function connect() {
-    if (!model || !mode || !configured) return;
+    if (!model || !mode || !configured || !languageReady) return;
     void act(
-      () => setup({ expectedCoordinator: coordinator, replace: !!coordinator, expectedRoute: model, expectedModeId: mode.id }),
+      () => setup({ expectedCoordinator: coordinator, replace: !!coordinator, expectedRoute: model, expectedModeId: mode.id, language }),
       t("운영 세션을 연결했습니다.", "Coordinator session connected."),
     ).then((result) => {
       if (result && live.current) {
-        setConfirm(false);
         if (result.pinFailed) setNotice(t("운영 세션을 연결했습니다. 사이드바 고정은 설정에서 다시 시도해 주세요.", "Coordinator connected. Retry sidebar pinning in Settings."));
       }
     });
@@ -189,6 +208,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
 
   if (settings) return <View style={{ gap: 14 }}>
     <FactReplyControls theme={theme} />
+    <MergeJudgmentControls theme={theme} />
     <CoordinatorPinControls theme={theme} coordinator={coordinator} />
     <View style={section}>
       <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
@@ -203,50 +223,36 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
             t("다음 작업 세션의 권한을 저장했습니다.", "Saved permissions for new worker sessions."), "provider");
           if (live.current) await refresh(!!result);
         }}
-        change={async (provider, included) => {
-        const result = await act(() => includeProvider({ provider, included, expectedRevision: data.revision }),
-          included ? t("이 실행기를 새 작업 배정에 포함했습니다.", "Provider included in new assignments.") : t("이 실행기를 새 작업 배정에서 제외했습니다.", "Provider excluded from new assignments."), "provider");
-        if (live.current) await refresh(!!result);
-      }} />}
+        />}
       {feedbackArea === "provider" && feedback}
     </View>
-    {data && <UsageRouting theme={theme} providers={data.providers} reports={data.usage ?? []} supplemental={data.displayUsage} enabled={data.usageRouting ?? false} busy={busy || loading || !data.usage}
-      onToggle={() => void (async () => {
-        const result = await act(() => changeUsageRouting({enabled:!data.usageRouting,expectedRevision:data.revision}), t("사용량 기반 배정 설정을 저장했습니다.","Saved the usage routing preference."), "routing");
+    {data && <UsageRouting theme={theme} providers={data.providers} reports={data.usage ?? []} supplemental={data.displayUsage} busy={busy || loading}
+      usage={{ enabled: data.usageRouting ?? false, ready: !!data.usage, onToggle: () => void (async () => {
+        const result = await act(() => changeUsageRouting({enabled:!data.usageRouting,expectedRevision:data.revision}), t("사용량으로 순서를 정하는 설정을 저장했습니다.","Saved the usage ordering preference."), "accounts");
         if (live.current) await refresh(!!result);
-      })()} />}
+      })() }}
+      onInclude={async (provider, included) => {
+        const result = await act(() => includeProvider({ provider, included, expectedRevision: data.revision }),
+          included ? t("이 계정을 자동 배정에 사용합니다.", "This account is used for automatic assignment.") : t("이 계정을 자동 배정에서 껐습니다.", "This account is off for automatic assignment."), "accounts");
+        if (live.current) await refresh(!!result);
+      }} />}
+    {feedbackArea === "accounts" && feedback}
     <View style={section}>
       <Text accessibilityRole="header" style={heading}>{t("모델 배정", "Model routing")}</Text>
-      <Text style={{ color: muted }}>{t("추천 설정은 연결된 실행기에서 사용할 수 있는 모델을 고릅니다. 직접 정하려면 후보를 원하는 순서대로 저장하세요.", "Recommended settings use available models from connected providers. To customize a grade, save its models in order of preference.")}</Text>
-      {data && <RouteEditor
-        data={data}
-        theme={theme}
-        busy={busy || loading}
-        save={async (grade, candidates, expectedRevision) => {
-          const result = await act(
-            () => savePolicy({ grade, candidates, expectedRevision }),
-            grade === "M" ? t("운영 세션 모델을 저장했습니다. 다음 생성 또는 교체부터 적용됩니다.", "Coordinator model saved for the next creation or replacement.") : t("배정표를 저장했습니다. 다음 배정부터 적용됩니다.", "Routing saved for the next assignment."),
-            "routing",
-          );
-          if (live.current) await refresh(!!result);
-          return !!result;
-        }}
-      />}
+      <Text style={{ color: muted }}>{t("어떤 일에 어떤 모델을 쓰는지 한눈에 보고, 그 줄에서 바로 바꿉니다. 바꾼 내용은 바로 저장되어 다음 배정부터 적용됩니다.", "See which model each kind of work uses and change it on its row. Changes are saved at once and apply from the next assignment.")}</Text>
+      {data && <RouteEditor data={data} theme={theme} busy={busy || loading}
+        save={(grade, candidates, expectedRevision) => saveRouting({ grade, candidates, expectedRevision })} />}
       {feedbackArea === "routing" && feedback}
     </View>
-    {configured && coordinator && <View style={section}>
-      <Text accessibilityRole="header" style={heading}>{t("운영 세션 교체", "Replace coordinator")}</Text>
-      <Text style={{ color: muted }}>{t("새 코디네이터를 만들 때 쓸 모델", "Model for the next coordinator")} · {loading ? t("조회 중…", "Loading\u2026") : routeName(model, t)}</Text>
-      {!loading && model && <Text style={{ color: muted }}>{modeText}</Text>}
-      {!loading && data && !model && <Text style={{ color: muted }}>{explainEmptyRoute(data, "M", t)}</Text>}
-      {confirm && <Text style={{ color }}>{t("새 운영 세션이 준비되면 담당자를 바꿉니다. 진행 중인 작업과 결정 카드는 유지됩니다.", "The new session takes over when ready. Current work and decisions stay on the board.")}</Text>}
-      <View style={wrap}>
-        <Button theme={theme} label={confirm ? t("교체 취소", "Cancel replacement") : t("새 코디네이터로 교체…", "Replace coordinator\u2026")}
-          disabled={busy || (!confirm && (loading || !model || !mode))} onPress={() => setConfirm(!confirm)} />
-        {confirm && <Button theme={theme} label={t("새 세션으로 교체", "Switch to new session")} disabled={busy || loading || !model || !mode} onPress={connect} />}
-      </View>
-      {feedbackArea === "coordinator" && feedback}
-    </View>}
+    {configured && coordinator && <CoordinatorReplace theme={theme} coordinator={coordinator} data={data} loading={loading} disabled={busy}
+      reload={() => void refresh()} onReplaced={refreshBoard}
+      extraAction={replacing => <Button theme={theme} label={t("다이제스트 요청", "Request digest")}
+        disabled={busy || replacing || photoDraft.reading}
+        onPress={() => { if (!photoDraft.readPending.current) void digest.request(); }} />}
+      footer={<>
+        <RetiredCoordinator theme={theme} coordinator={coordinator} open={openCoordinator} />
+        <DigestFeedback theme={theme} feedback={digest.feedback} />
+      </>} />}
   </View>;
 
   return <View style={section}>
@@ -255,33 +261,29 @@ export function OperationsPanel({ theme, settings, coordinator, configured, refr
       {coordinator && openCoordinator && <SessionChip theme={theme} label={t("코디네이터 세션", "Coordinator session")} accessibilityLabel={t("코디네이터 세션 열기", "Open coordinator session")} onPress={() => openCoordinator(coordinator)} />}
     </View>
     {coordinator ? <>
-      <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
-        <Text style={{ color, fontWeight: "600" }}>{t("코디네이터에게 맡길 일", "Request for the coordinator")}</Text>
-        <Button theme={theme} expanded={editorExpanded}
-          label={editorExpanded ? t("입력창 접기", "Collapse editor") : t("입력창 펼치기", "Expand editor")}
-          onPress={() => setEditorExpanded(expanded => !expanded)} />
-      </View>
+      <Text style={{ color, fontWeight: "600" }}>{t("코디네이터에게 맡길 일", "Request for the coordinator")}</Text>
       <PhotoComposer theme={theme} disabled={busy} draft={photoDraft} text={text} showHint
         openSession={openCoordinator ? () => openCoordinator(coordinator) : undefined}>
-        <SendTextInput send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
-          placeholderTextColor={muted} style={{ minHeight: 64, height: editorExpanded ? Math.min(480, Math.max(160, Math.round(windowHeight * 0.48))) : undefined,
+        <AutoGrowInput send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
+          placeholderTextColor={muted} style={{ minHeight: 64,
             padding: 10, textAlignVertical: "top", color,
             backgroundColor: theme.colors.surface0, borderColor: inputFocused ? theme.colors.accent : muted, borderWidth: 2, borderRadius: 7 }}
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
           editable={!busy} multiline maxLength={24000} onChangeText={setText} />
       </PhotoComposer>
+      <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />
-        <Button theme={theme} label={t("다이제스트 요청", "Request digest")} disabled={busy || photoDraft.reading || !configured} onPress={() => void post("digest")} />
       </View>
-      <Text style={{ color: muted }}>{!configured ? t("설정에서 관리할 프로젝트를 선택해 주세요.", "Choose a project to manage in Settings.") : t("작업 요청은 코디네이터에게 전달됩니다. 다이제스트는 내 결정과 추천 답장을 모읍니다. 자동 답장이 켜져 있으면 보드에서 확인한 사실 질문도 처리합니다.", "Requests go to the coordinator. A digest gathers decisions and suggested replies. When automatic replies are on, it also answers verified board questions.")}</Text>
+      <Text style={{ color: muted }}>{!configured ? t("설정에서 관리할 프로젝트를 선택해 주세요.", "Choose a project to manage in Settings.") : t("작업 요청은 코디네이터에게 전달됩니다.", "Work requests go to the coordinator.")}</Text>
     </> : <>
       <Text style={{ color: muted }}>{loading ? t("사용할 수 있는 모델을 확인하고 있습니다.", "Checking available models\u2026") :
         model ? t(`연결된 모델로 운영 세션을 만듭니다 · ${routeName(model, t)}`, `Create a coordinator session with ${routeName(model, t)}`) :
         data ? explainEmptyRoute(data, "M", t) : t("설정에서 실행기와 모델을 새로 고쳐 주세요.", "Refresh providers and models in Settings.")}</Text>
       {!loading && model && <Text style={{ color: muted }}>{modeText}</Text>}
-      <View style={wrap}><Button theme={theme} label={data?.routing.M ? t("저장한 모델로 시작", "Start with saved model") : t("추천 설정으로 시작", "Start with recommended settings")} disabled={busy || loading || !model || !mode} onPress={connect} /></View>
+      <View style={wrap}><Button theme={theme} label={data?.routing.M ? t("저장한 모델로 시작", "Start with saved model") : t("추천 설정으로 시작", "Start with recommended settings")} disabled={busy || loading || !model || !mode || !languageReady} onPress={connect} /></View>
     </>}
     {feedback}
+    {coordinator && <SentRequestHistory theme={theme} coordinator={coordinator} open={openCoordinator} refreshKey={sendAttempts} />}
   </View>;
 }

@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { preferCapacity, type AccountUsage } from "./usage-routing";
+import { hostIdentity, placementFields } from "./host-assignment";
 
 const identifier = z.string().min(1).max(256);
-const projectId = z.string().min(1).max(4096);
+export const dispatchProjectId = z.string().min(1).max(4096);
 export const gradeSchema = z.enum(["A", "B", "C", "D", "M"]);
 export const workerGradeSchema = z.enum(["A", "B", "C", "D"]);
 export const routeChoiceSchema = z.object({
@@ -32,12 +33,14 @@ export const catalogModelSchema = z.object({
   coordinatorMode: z.object({ id: identifier, label: z.string() }).nullable().optional(),
 });
 export const routePolicySchema = z.partialRecord(gradeSchema, z.array(routeChoiceSchema).min(1).max(12));
-export const workspaceChoiceSchema = z.object({ id: identifier, projectId, title: z.string() });
+export const workspaceChoiceSchema = z.object({ id: identifier, projectId: dispatchProjectId, title: z.string() });
 export const dispatchInputSchema = z.strictObject({
-  projectId, workspaceId: identifier, grade: workerGradeSchema,
+  projectId: dispatchProjectId, workspaceId: identifier, grade: workerGradeSchema,
   title: z.string().trim().min(1).max(160), prompt: z.string().trim().min(1).max(24000),
   requestKey: z.string().min(12).max(96).regex(/^[a-zA-Z0-9_-]+$/),
   expectedRoute: routeChoiceSchema, expectedModeId: identifier.optional(), needsHooks: z.boolean().optional(),
+  routeSource: z.literal("coordinator").optional(),
+  ...placementFields, expectedHostId: hostIdentity.optional(),
 });
 
 export type Grade = z.infer<typeof gradeSchema>;
@@ -52,8 +55,12 @@ function primary(provider: string) {
   return provider === "claude" || provider === "codex";
 }
 
+export function supportsWorkerHooks(provider: string) {
+  return primary(provider);
+}
+
 export function eligibleProvider(grade: Grade, provider: string, needsHooks = false, catalog?: readonly CatalogModel[]) {
-  if (needsHooks && !primary(provider)) return false;
+  if (needsHooks && !supportsWorkerHooks(provider)) return false;
   if (grade === "M") {
     if (!catalog) return primary(provider);
     // Old catalogs omitted mode discovery for Claude Code and Codex.
@@ -83,7 +90,7 @@ const recommendations: Record<Grade, Recommendation[]> = {
   M: [["claude", "claude-opus-5-5", "high"], ["codex", "gpt-6.2-sol", "high"]],
 };
 
-function available(choice: RouteChoice, catalog: CatalogModel[]) {
+export function available(choice: RouteChoice, catalog: CatalogModel[]) {
   return catalog.some(m => m.provider === choice.provider && m.model === choice.model &&
     (choice.effort === null || m.efforts.includes(choice.effort)));
 }
@@ -105,14 +112,9 @@ export function validateCandidates(grade: Grade, candidates: RouteChoice[], cata
   }
 }
 
-export function resolveRoute(grade: Grade, policy: RoutePolicy, catalog: CatalogModel[], needsHooks = false, usage:readonly AccountUsage[] = []): RouteChoice | null {
-  const providers = new Set(catalog.map(m => m.provider));
-  for (const provider of providers) {
-    if (!eligibleProvider(grade, provider, needsHooks, catalog)) providers.delete(provider);
-  }
-  const allowed = catalog.filter(m => providers.has(m.provider));
-  const overrides = policy[grade];
-  if (overrides) return overrides.find(choice => available(choice, allowed)) ?? null;
+// The models the board tries on its own, best first: the recommendation table, then each remaining provider's default.
+export function recommendedRoutes(grade: Grade, catalog: CatalogModel[], needsHooks = false): RouteChoice[] {
+  const allowed = eligibleCatalog(grade, catalog, needsHooks);
   const choices: RouteChoice[] = [];
   for (const [provider, model, effort] of recommendations[grade]) {
     const match = allowed.find(m => m.provider === provider && m.model === model);
@@ -125,5 +127,22 @@ export function resolveRoute(grade: Grade, policy: RoutePolicy, catalog: Catalog
     const effort = grade !== "M" && primary(model.provider) && model.efforts.includes("high") ? "high" : null;
     choices.push({provider:model.provider,model:model.model,effort});
   }
-  return preferCapacity(choices,usage);
+  return choices;
+}
+
+function eligibleCatalog(grade: Grade, catalog: CatalogModel[], needsHooks: boolean) {
+  const providers = new Set(catalog.map(m => m.provider));
+  for (const provider of providers) {
+    if (!eligibleProvider(grade, provider, needsHooks, catalog)) providers.delete(provider);
+  }
+  return catalog.filter(m => providers.has(m.provider));
+}
+
+export function resolveRoute(grade: Grade, policy: RoutePolicy, catalog: CatalogModel[], needsHooks = false, usage:readonly AccountUsage[] = []): RouteChoice | null {
+  const overrides = policy[grade];
+  if (overrides) {
+    const allowed = eligibleCatalog(grade, catalog, needsHooks);
+    return overrides.find(choice => available(choice, allowed)) ?? null;
+  }
+  return preferCapacity(recommendedRoutes(grade, catalog, needsHooks),usage);
 }

@@ -158,9 +158,10 @@ test("blocked policies, queue, closed/draft, checks, reviews, permissions and un
     [{ isDraft: true }, "draft"],
     [{ state: "CLOSED" }, "closed"],
     [{ mergeStateStatus: "BLOCKED" }, "blocked"],
-    [{ mergeable: "UNKNOWN" }, "unknown"],
+    [{ mergeable: "UNKNOWN" }, "computing"],
+    [{ mergeStateStatus: "UNKNOWN" }, "computing"],
     [{ autoMergeRequest: { enabledAt: "now" } }, "auto-merge"],
-    [{ reviewDecision: "REVIEW_REQUIRED" }, "blocked"],
+    [{ reviewDecision: "REVIEW_REQUIRED" }, "review-required"],
     [{ reviewDecision: "CHANGES_REQUESTED" }, "changes-requested"],
     [{ mergeable: "CONFLICTING" }, "conflict"],
     [{ statusCheckRollup: { state: "FAILURE", contexts: { totalCount: 2 } } }, "checks-failed"],
@@ -362,7 +363,7 @@ test("confirmed board merges survive a fresh read; repeats keep their original t
     else process.env.PASEO_HOME = oldHome;
   }
   const page = {entries:[], pageInfo:{hasMore:false, nextCursor:null}};
-  const paseo = {agents:{list:async()=>page}, workspaces:{list:async()=>page}, projects:{list:async()=>({projects:[]})}};
+  const paseo = {agents:{list:async()=>page}, workspaces:{list:async()=>page}, projects:{list:async()=>({projects:[{projectId:target.projectId, projectRootPath:""}]})}};
   const snapshot = async () => boardSnapshot.output.parse(await handlers.get(boardSnapshot.name)({fresh:true}, {paseo}));
   f.store.change(scope => {scope.projectRepositories[target.projectId] = {mode:"off"};});
   expect((await snapshot()).replyHistory).toEqual([{...entries[0], key:"merge:org/site#7", status:"recorded"}]);
@@ -408,5 +409,68 @@ test("only the confirmed mutation, never polling, stale confirmations or an exte
   await service.confirm(one.token);
   expect(delivered).toHaveLength(1);
   expect(delivered[0].entry.pullMerge).toEqual({status:"merged",repo:target.repo,number:7,mergeSha:merged});
+  expect(f.mutations()).toBe(1);
+});
+
+test("preview stops when the PR head moved past the commit the board showed", async () => {
+  const f = fixture();
+  expect(await f.preview({ ...target, expectedHeadSha: head } as never)).toMatchObject({ status: "ready", headSha: head });
+  const before = f.behavior.invalidations;
+  const moved = await f.preview({ ...target, expectedHeadSha: "d".repeat(40) } as never);
+  expect(moved).toMatchObject({ status: "blocked", reason: "changed", token: null });
+  expect(f.behavior.invalidations).toBe(before + 1);
+  expect(f.mutations()).toBe(0);
+});
+
+test("a merge confirmed after another merge moved the base reports outdated, never merges, and a new preview works", async () => {
+  const f = fixture(),
+    first = await f.preview();
+  f.p.baseRef.target.oid = "d".repeat(40);
+  expect(await f.confirm(first.token)).toMatchObject({ status: "changed", reason: "outdated" });
+  expect(f.mutations()).toBe(0);
+  const next = await f.preview();
+  expect(next).toMatchObject({ status: "ready", headSha: head, baseSha: "d".repeat(40) });
+  expect(await f.confirm(next.token)).toMatchObject({ status: "merged" });
+  // A moved head is not outdated: it needs a new review.
+  const g = fixture(),
+    shown = await g.preview();
+  g.p.headRefOid = "e".repeat(40);
+  expect(await g.confirm(shown.token)).toMatchObject({ status: "changed", reason: "changed" });
+  expect(g.mutations()).toBe(0);
+});
+
+test("a PR with a change request on its head is not merged from the board until the card is reopened", async () => {
+  const f = fixture();
+  const key = "org/site#7";
+  const asked = (extra = {}) => f.store.change((s) => {
+    s.pullChangeRequests[key] = { repo: "org/site", number: 7, projectId: "selected", headSha: head, title: "A plain title", text: "Keep the old flag",
+      recipientId: "worker-1", coordinator: false, messageId: "00000000-0000-4000-8000-000000000001", messageHash: "d".repeat(64), fingerprint: "e".repeat(64),
+      at: "2026-11-25T02:00:00.000Z", status: "sent", ...extra };
+  });
+  // An old card on another screen still shows Merge on board: the preview stops and no token is issued.
+  asked();
+  expect(await f.preview()).toMatchObject({ status: "blocked", reason: "change-requested", token: null });
+  // A request whose delivery is still unknown holds the merge as well.
+  asked({ status: "pending" });
+  expect(await f.preview()).toMatchObject({ status: "blocked", reason: "change-requested", token: null });
+  // A preview opened before the request cannot be confirmed after it.
+  f.store.change((s) => { delete s.pullChangeRequests[key]; });
+  const open = await f.preview();
+  expect(open.status).toBe("ready");
+  asked();
+  expect(await f.confirm(open.token)).toMatchObject({ status: "blocked", reason: "change-requested" });
+  expect(f.mutations()).toBe(0);
+  // A ready verdict the coordinator records on the same head afterwards does not lift it: it may not know about the request.
+  f.store.change((s) => { s.pullJudgments[key] = { repo: "org/site", number: 7, headSha: head, verdict: "ready", reason: "Checked again", at: "2026-11-25T03:00:00.000Z", coordinator: "coord" }; });
+  expect(await f.preview()).toMatchObject({ status: "blocked", reason: "change-requested", token: null });
+  expect(await f.confirm(open.token)).toMatchObject({ status: "blocked", reason: "change-requested" });
+  expect(f.mutations()).toBe(0);
+  // Only a request about another head, or the person reopening the card, lets the merge through again.
+  asked({ headSha: "f".repeat(40) });
+  expect((await f.preview()).status).toBe("ready");
+  asked({ withdrawnAt: "2026-11-25T02:30:00.000Z" });
+  const again = await f.preview();
+  expect(again.status).toBe("ready");
+  expect((await f.confirm(again.token)).status).toBe("merged");
   expect(f.mutations()).toBe(1);
 });
