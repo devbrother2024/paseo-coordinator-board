@@ -114,10 +114,16 @@ function ReplyBody({ item, theme }: PluginTimelineItemProps<BoardReplyMessage>) 
   const [raw, setRaw] = useState(false);
   const c = theme.colors;
   return <View style={{ alignSelf: "flex-end", maxWidth: "95%", padding: 12, gap: 6, borderRadius: 12, backgroundColor: c.surface2 }}>
-    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("보드에서 보낸 답", "Sent from the board")}{item.data.heading ? " · " + item.data.heading : ""}</Text>
+    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+      {item.data.kind === "request" ? t("보드에서 보낸 요청", "Request sent from the board")
+        : item.data.kind === "question" ? t("보드에서 보낸 질문", "Question sent from the board") : t("보드에서 보낸 답", "Reply sent from the board")}
+      {item.data.heading ? " · " + item.data.heading : ""}
+    </Text>
     {/* What the reply answers, so a reply to an old question still reads on its own. */}
     {!raw && item.data.asked.length > 0 && <View style={{ gap: 2, paddingLeft: 8, borderLeftWidth: 2, borderColor: c.border }}>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{t("답한 질문", "Answering")}</Text>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+        {item.data.kind === "reply" ? t("답한 질문", "Answering") : t("카드 질문", "Card question")}
+      </Text>
       {item.data.asked.map((line, index) => <Text key={index} selectable style={{ color: c.foregroundMuted, fontSize: 13 }}>
         {/^\+\d+$/.test(line) ? t(`외 ${line.slice(1)}개`, `${line.slice(1)} more`) : line}
       </Text>)}

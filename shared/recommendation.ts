@@ -12,3 +12,12 @@ export const requestRecommendation = defineRpc({
   }),
   output: sendDecision.output,
 });
+
+// How long a requested recommendation shows as awaited. The request goes to the coordinator, which may answer by
+// recording a recommendation, or by judging that nothing is left for the person; past this the card says no
+// recommendation came and the request can be sent again (2026-12-02: "Recommendation requested" stayed for good).
+export const ADVICE_WAIT_MS = 10 * 60_000;
+export function adviceStatus(requestedAt: number | null, now: number): "none" | "waiting" | "late" {
+  if (requestedAt === null) return "none";
+  return now - requestedAt < ADVICE_WAIT_MS ? "waiting" : "late";
+}
