@@ -635,3 +635,20 @@ test("four stalled remote reads time out and let the next session load", async (
     await discovery;
   }
 });
+
+test("an older assignment call without placement fields still obeys the local host's switch and limit", async () => {
+  // Codex on the 0.6.0 release PR: the legacy local path created workers after assignments were turned off or the host
+  // was full, because it skipped the placement checks.
+  const legacy = (s: ReturnType<typeof scenario>) => {
+    const { expectedHostId, platform, ...job } = s.job;
+    return s.assign({ ...job, workspaceId: s.mac.workspace.id, requestKey: "legacy-worker-key" });
+  };
+  const off = scenario();
+  off.store.change(scope => { scope.assignmentHosts[local.serverId] = { ...scope.assignmentHosts[local.serverId], enabled: false }; });
+  await expect(legacy(off)).rejects.toThrow(/배정이 꺼져/);
+  expect(off.mac.creates.size + off.win.creates.size).toBe(0);
+  const full = scenario();
+  full.store.change(scope => { scope.assignmentHosts[local.serverId] = { ...scope.assignmentHosts[local.serverId], limit: 2 }; });
+  await expect(legacy(full)).rejects.toThrow(/상한/);
+  expect(full.mac.creates.size + full.win.creates.size).toBe(0);
+});
