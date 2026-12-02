@@ -9,6 +9,8 @@ export const requestRecommendation = defineRpc({
   }).extend({
     coordinator: z.string().min(1).max(256),
     language: z.enum(["ko", "en"]),
+    // How many times this card's recommendation was asked for, counting this one. Above 1 is Ask again.
+    attempt: z.number().int().min(1).max(20).optional(),
   }),
   output: sendDecision.output,
 });

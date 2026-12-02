@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sendDecision, type DecisionInput } from "../shared/decision-actions";
 import { requestRecommendation } from "../shared/recommendation";
-import { registerRecommendation } from "../server/recommendation";
+import { recommendationPrompt, registerRecommendation } from "../server/recommendation";
 import { ConversationReader } from "../server/conversation";
 import { decorateDecision, DecisionSender } from "../server/decisions";
 import { discoverSessions } from "../server/discovery";
@@ -424,4 +424,21 @@ test("canceling a held conversation reply prevents delivery after the worker bec
   await restarted.resume(f.sdk);
   expect(f.prefs.read().queuedDecisions).toEqual({});
   expect(f.sent).toBeEmpty();
+});
+
+test("asking a coordinator again sends a new recommendation request instead of matching the first", async () => {
+  // Bugbot on #85: Ask again minted a new key, but the same card, version and text matched the first request.
+  const f = await fixture();
+  const card = await f.row();
+  const ask = (attempt: number, requestKey: string) => f.send({ version: card.decision.version, action: "coordinate", recipientId: "coordinator",
+    text: recommendationPrompt("worker", "ko", attempt), requestKey });
+  await ask(1, "advice-000000001");
+  await ask(1, "advice-000000002");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(1);
+  await ask(2, "advice-000000003");
+  const sent = f.sent.filter(item => item.id === "coordinator");
+  expect(sent).toHaveLength(2);
+  expect(sent[1].text).toContain("다시 요청(2번째)");
+  expect(recommendationPrompt("worker", "en", 3)).toContain("Asked again (3rd time)");
+  expect(recommendationPrompt("worker", "ko")).not.toContain("다시 요청");
 });
