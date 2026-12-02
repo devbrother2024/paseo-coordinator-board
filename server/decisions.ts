@@ -33,7 +33,7 @@ function requireScope(scope: Preferences, input: DecisionInput) {
   if (!scope.projects.includes(input.projectId) || !recipient || recipient !== input.recipientId) throw Error(changed);
 }
 
-function messageUuid(key: string) {
+export function messageUuid(key: string) {
   const h = hash(["coordinator-board/decision", key]);
   return [h.slice(0, 8), h.slice(8, 12), "4" + h.slice(13, 16), "8" + h.slice(17, 20), h.slice(20, 32)].join("-");
 }
@@ -46,6 +46,11 @@ export class DecisionSender {
   constructor(private store: PreferenceStore, private notes: NoteStore, private reader: ConversationReader) {
     this.queuePhotos = join(store.directory,"queued-conversation-photos");
     this.sessionPhotos = new SessionPhotoStore(join(store.directory, "session-photos"));
+  }
+
+  /** What the host already sent from cards, read-only. */
+  receipts() {
+    return this.store.read().decisionReceipts;
   }
 
   send(paseo: Sdk, input: DecisionInput): Promise<Receipt> {

@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { requestRecommendation } from "../shared/recommendation";
-import type { DecisionSender } from "./decisions";
+import { nextRecommendationAttempt, requestRecommendation } from "../shared/recommendation";
+import { messageUuid, type DecisionSender } from "./decisions";
 
 // `attempt` above 1 marks a request asked again after no recommendation came. It also makes the text differ, so the
 // sender does not take it for the first request (Bugbot on #85).
@@ -25,6 +25,9 @@ export function registerRecommendation(server: PluginServerContext, decisions: D
     requestKey: input.requestKey,
     recipientId: input.coordinator,
     action: "coordinate",
-    text: recommendationPrompt(input.sessionId, input.language, input.attempt ?? 1),
+    // Numbered from what this host already sent for the card, so a reopened board does not repeat an earlier request
+    // after the wait, and a press within the wait is the same request.
+    text: recommendationPrompt(input.sessionId, input.language,
+      nextRecommendationAttempt(decisions.receipts(), input.sessionId, input.version, messageUuid(input.requestKey), Date.now())),
   }));
 }

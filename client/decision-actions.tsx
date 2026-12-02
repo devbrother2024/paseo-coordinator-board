@@ -62,7 +62,6 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
   const [titleHeights, setTitleHeights] = useState<{ fullHeight?: number; shownHeight?: number }>({});
   const [requestedFrom, setRequestedFrom] = useState<string | null>(null);
   const [requestedAt, setRequestedAt] = useState<number | null>(null);
-  const [asked, setAsked] = useState(0);
   const [, setTick] = useState(0);
   // Re-render when the wait for a requested recommendation runs out.
   useEffect(() => {
@@ -151,12 +150,10 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
     pending.current = true; setBusy(true); setError(null);
     try {
       const result = await askRecommendation({ projectId: session.projectId, sessionId: session.id,
-        version: decision.version, coordinator, language, requestKey: recommendationKey.current.key,
-        ...(advice === "late" ? { attempt: Math.min(asked + 1, 20) } : {}) });
+        version: decision.version, coordinator, language, requestKey: recommendationKey.current.key });
       if (!result.ok || result.recipientId !== coordinator) throw Error();
       setRequestedFrom(coordinator);
       setRequestedAt(Date.now());
-      setAsked(n => advice === "late" ? n + 1 : 1);
     } catch {
       setError(["추천 요청을 확인하지 못했습니다. 최신 카드와 코디네이터를 확인해 주세요.",
         "Could not confirm the recommendation request. Check the current card and coordinator."]);

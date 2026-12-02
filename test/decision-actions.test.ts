@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sendDecision, type DecisionInput } from "../shared/decision-actions";
-import { requestRecommendation } from "../shared/recommendation";
+import { ADVICE_WAIT_MS, requestRecommendation } from "../shared/recommendation";
 import { recommendationPrompt, registerRecommendation } from "../server/recommendation";
 import { ConversationReader } from "../server/conversation";
 import { decorateDecision, DecisionSender } from "../server/decisions";
@@ -501,4 +501,33 @@ test("asking a coordinator again sends a new recommendation request instead of m
   expect(sent[1].text).toContain("다시 요청(2번째)");
   expect(recommendationPrompt("worker", "en", 3)).toContain("Asked again (3rd time)");
   expect(recommendationPrompt("worker", "ko")).not.toContain("다시 요청");
+});
+
+test("a new recommendation request after the board reopens is numbered from what the host sent, and a retry is not", async () => {
+  // Codex on #85: a reopened board counted from 1 again, repeated an earlier request's text and nothing was sent.
+  const f = await fixture();
+  let handler;
+  registerRecommendation({handle(contract, fn) { handler = fn; }}, f.sender);
+  const request = (requestKey: string) => handler(requestRecommendation.input.parse({ sessionId:"worker", projectId:"project",
+    version:f.input.version, requestKey, coordinator:"coordinator", language:"ko" }), {paseo:f.sdk});
+  const age = () => f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  await request("advice-first-0001");
+  // Pressed again within the wait (a fresh key from a reopened board): the same request, nothing new is sent.
+  await request("advice-early-0009");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(1);
+  // The board reopened after the wait: a fresh view, a fresh key, no memory of the first request.
+  age();
+  await request("advice-after-0002");
+  const sent = f.sent.filter(item => item.id === "coordinator");
+  expect(sent).toHaveLength(2);
+  expect(sent[0].text).not.toContain("다시 요청");
+  expect(sent[1].text).toContain("다시 요청(2번째)");
+  // A retry of the same request matches its first delivery instead of becoming a third.
+  await request("advice-after-0002");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(2);
+  age();
+  await request("advice-third-0003");
+  expect(f.sent.filter(item => item.id === "coordinator").at(-1).text).toContain("다시 요청(3번째)");
 });
