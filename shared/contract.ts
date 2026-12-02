@@ -38,16 +38,19 @@ const session = z.object({
   decisionAnswered: z.boolean().optional(),
   boardFact: factSchema.extend({ current: z.boolean() }).optional(),
   nativePending: z.boolean().optional(),
+  // The session stopped on an error: neither a reply nor a coordination request can reach it until it is looked at.
+  stoppedOnError: z.literal(true).optional(),
   permissionVersion: z.string().optional(),
   decisionRequestedAt: z.string().optional(),
   activityAt: z.string().optional(),
   waitingSince: z.string().optional(),
   // The open question the board found in the session's conversation, kept until something shows it was handled.
   // `later` counts the session's messages since. `maybeAnswered`: the person wrote something else to the session after it.
-  // `ended`: the session ended or the board cannot find it. `older`: earlier questions of the session still open.
+  // `ended`: the session is closed or the board cannot find it. `gone`: the board cannot find it (archived, deleted or
+  // unreachable), so no reply can reach it; a closed session it still lists is only resting and a reply wakes it. `older`: earlier questions of the session still open.
   keptQuestion: z.object({
     key: z.string().min(1).max(64), later: z.number().int().min(0),
-    maybeAnswered: z.literal(true).optional(), ended: z.literal(true).optional(),
+    maybeAnswered: z.literal(true).optional(), ended: z.literal(true).optional(), gone: z.literal(true).optional(),
     // The person's done note on the session already closed an earlier question, so it does not hide this one.
     noteSpent: z.literal(true).optional(),
     // The coordinator judged that the question still needs the person, and why.
