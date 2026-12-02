@@ -472,3 +472,16 @@ test("a reply to a closed session's card reads its record fresh, after a restart
   await restarted.send(g.sdk, sendDecision.input.parse({ ...g.input, version: shown.decision.version, requestKey: "send-000000003" }));
   expect(g.sent.map(item => item.id)).toEqual(["worker"]);
 });
+
+test("a session stopped on an error is marked on its row, so its card shows no reply box", async () => {
+  // Bugbot on #81: a listed closed session stopped on an error looked resting and offered a reply the server refuses.
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  f.actors.worker.attentionReason = "error";
+  const rows = await discoverSessions(f.sdk);
+  expect(rows.find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+  f.actors.worker.attentionReason = null;
+  expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBeUndefined();
+  f.actors.worker.status = "error";
+  expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+});

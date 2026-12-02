@@ -6,14 +6,17 @@ import type { SessionRow } from "../shared/contract";
  * what to do. Whether a question was handled is for the coordinator to judge, so the card never says it may have been
  * answered, and it is never faded. Returns null for every other card.
  */
-export function keptQuestionNotice(session: Pick<SessionRow, "keptQuestion" | "decision">) {
+export function keptQuestionNotice(session: Pick<SessionRow, "keptQuestion" | "decision" | "stoppedOnError">) {
   const kept = session.keptQuestion;
   if (!kept || session.decision?.source !== "conversation") return null;
   const todo = kept.verdictTodo;
   const line: [string, string] | null = kept.verdict === "needed"
     ? (todo ? ["처리 필요 · " + todo, "Needs your decision · " + todo] : ["처리 필요", "Needs your decision"])
     : null;
-  return { key: kept.key, ended: !!kept.ended, gone: !!kept.gone, line, older: kept.older ?? [], verdictEvidence: kept.verdictEvidence };
+  // Why no reply can be sent from the card, if none can: the board cannot find the session, or it stopped on an error.
+  // A closed session that is neither is resting: a reply wakes it.
+  const blocked: "gone" | "error" | null = kept.gone ? "gone" : session.stoppedOnError ? "error" : null;
+  return { key: kept.key, ended: !!kept.ended, gone: !!kept.gone, blocked, resting: !!kept.ended && !blocked, line, older: kept.older ?? [], verdictEvidence: kept.verdictEvidence };
 }
 
 type OlderQuestion = NonNullable<NonNullable<SessionRow["keptQuestion"]>["older"]>[number];

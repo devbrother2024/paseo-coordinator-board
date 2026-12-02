@@ -86,6 +86,7 @@ export function sessionRow(agent: Entry["agent"], project: Entry["project"] | nu
     ...(waitingSince ? { waitingSince } : {}),
     ...(agent.attentionReason === "permission" && agent.attentionTimestamp ? {decisionRequestedAt:agent.attentionTimestamp} : {}),
     ...(permission ? { permissionVersion: permission } : {}),
+    ...(agent.status === "error" || agent.attentionReason === "error" ? { stoppedOnError: true as const } : {}),
   };
 }
 

@@ -38,6 +38,8 @@ const session = z.object({
   decisionAnswered: z.boolean().optional(),
   boardFact: factSchema.extend({ current: z.boolean() }).optional(),
   nativePending: z.boolean().optional(),
+  // The session stopped on an error: neither a reply nor a coordination request can reach it until it is looked at.
+  stoppedOnError: z.literal(true).optional(),
   permissionVersion: z.string().optional(),
   decisionRequestedAt: z.string().optional(),
   activityAt: z.string().optional(),
