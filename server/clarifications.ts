@@ -16,7 +16,7 @@ import type { PreferenceStore, Preferences } from "./preferences";
 import type { SessionRow, Note } from "../shared/contract";
 import type { Evidence } from "./conversation";
 import { isCurrentMembership, managedSessions } from "./session-links";
-import { canReceiveBoardInput, discoverSessions, permissionVersion } from "./discovery";
+import { canTakePersonInput, discoverSessions, permissionVersion } from "./discovery";
 import { isManagedCoordinator } from "./preferences";
 import { discoverBoardSessions } from "./board-sessions";
 import { withAssignmentHost } from "./host-assignment";
@@ -212,7 +212,8 @@ export class ClarificationSender {
         if (!live || live.id !== sessionId || live.archivedAt || live.internal) throw Error(changed);
         if (
           sessionId === input.recipientId &&
-          !canReceiveBoardInput(live,target.recipientId===view.coordinator || target.recipientId===target.sourceCoordinatorId)
+          // A question the person wrote: a resting (closed) recipient wakes for it.
+          !canTakePersonInput(live,target.recipientId===view.coordinator || target.recipientId===target.sourceCoordinatorId)
         )
           throw Error(changed);
         if (

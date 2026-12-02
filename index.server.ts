@@ -14,7 +14,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { boardDecisionCount, boardScope, boardSnapshot, reportingKey, saveNote, setReporting, type SessionRow } from "./shared/contract";
-import { canReceiveBoardInput, discoverSessions } from "./server/discovery";
+import { canReceiveBoardInput, canTakePersonInput, discoverSessions } from "./server/discovery";
 import { projectFolderMap, type ProjectFolders } from "./shared/project-folders";
 import { attachReportTool } from "./server/reporting";
 import { ConversationReader, excerpt } from "./server/conversation";
@@ -479,7 +479,13 @@ export default function contribute(server: PluginServerContext) {
     if (owned) rows = await discoverSessions(paseo);
     const agent=(await handle.refresh())?.agent;
     if (!agent || agent.id!==targetId || agent.internal || agent.archivedAt) return {blocked:"recipient-missing"};
-    if (agent.status==="closed" || agent.status==="error") return {blocked:agent.status==="closed" ? "recipient-closed" : "recipient-error"};
+    // A resting (closed) recipient wakes for the person's reply. One stopped on an error, or closed while it waits on a
+    // permission, takes nothing (2026-12-02: a resting coordinator blocked ledger replies).
+    if (agent.status==="error" || agent.attentionReason==="error") return {blocked:"recipient-error"};
+    // Only a coordinator (the ledger owner, or the coordinator a reply is redirected to) is woken from closed. A work
+    // session's closed card goes to its ledger owner instead.
+    const coordinatorTarget = owned || fallback;
+    if (agent.status==="closed" && (!coordinatorTarget || !canTakePersonInput(agent,false))) return {blocked:"recipient-closed"};
     const after = mismatch();
     if (after) return {blocked:after};
     return {
@@ -494,7 +500,7 @@ export default function contribute(server: PluginServerContext) {
       },
       accepted:(messageId,matches)=>arrived(handle,messageId,matches),
       verbatim:agent.status==="running" && !owned && !fallback && targetId!==prefs.read().coordinator,
-      ready:canReceiveBoardInput(agent,!item.deliverWhenIdle),
+      ready:coordinatorTarget ? canTakePersonInput(agent,!item.deliverWhenIdle) : canReceiveBoardInput(agent,!item.deliverWhenIdle),
     };
   }
   const resumeReplies = tracked.register(server, () => new Set(prefs.read().projects), invalidateCount, prepareTracked, ({paseo}) => ({

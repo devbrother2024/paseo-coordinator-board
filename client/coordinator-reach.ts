@@ -76,6 +76,7 @@ function steps(reach: CoordinatorReach, role: ReachRole, t: Translate) {
 }
 
 export function reachNotice(reach: CoordinatorReach | null | undefined, t: Translate, role: ReachRole = "coordinator"): ReachNotice | null {
-  if (!reach || reach.state === "ok") return null;
+  // A resting (closed) session wakes on the next message: nothing to explain or replace.
+  if (!reach || reach.state === "ok" || reach.state === "closed") return null;
   return { title: title(reach.state, subject(role, t), t), effect: effect(reach.state, role, t), steps: steps(reach, role, t) };
 }
