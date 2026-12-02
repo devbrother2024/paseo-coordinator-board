@@ -20,6 +20,13 @@ export function canReceiveBoardInput(agent:Pick<Entry["agent"],"status"|"activeT
   return allowActive && agent.status==="running" && !!agent.activeTurn && supportsSteer(steerProvider(agent));
 }
 
+// A closed session is resting, not gone: Paseo resumes it when a message arrives. Only a reply the person wrote on a card
+// may wake it (board-generated messages do not), and not while it waits on a permission or stopped on an error.
+export function canWakeForReply(agent:Pick<Entry["agent"],"status"|"pendingPermissions"|"attentionReason"> & {archivedAt?:string|null}) {
+  return agent.status==="closed" && !agent.archivedAt && !agent.pendingPermissions.length &&
+    agent.attentionReason!=="permission" && agent.attentionReason!=="error";
+}
+
 export function permissionVersion(agent: Entry["agent"]) {
   const requests = agent.pendingPermissions.map(p => [p.id, p.title, p.name, p.description, p.kind,
     p.detail?.type === "shell" ? [p.detail.command, p.detail.cwd] : p.input?.command,
@@ -79,6 +86,7 @@ export function sessionRow(agent: Entry["agent"], project: Entry["project"] | nu
     ...(waitingSince ? { waitingSince } : {}),
     ...(agent.attentionReason === "permission" && agent.attentionTimestamp ? {decisionRequestedAt:agent.attentionTimestamp} : {}),
     ...(permission ? { permissionVersion: permission } : {}),
+    ...(agent.status === "error" || agent.attentionReason === "error" ? { stoppedOnError: true as const } : {}),
   };
 }
 

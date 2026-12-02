@@ -426,6 +426,66 @@ test("canceling a held conversation reply prevents delivery after the worker bec
   expect(f.sent).toBeEmpty();
 });
 
+test("a card whose session is closed still takes a reply, and the reply wakes that session", async () => {
+  // 2026-12-01: a closed (resting) session's card showed "the session ended, no reply can be sent" with no input.
+  // Paseo resumes a closed session when it receives a message, so the person's reply goes to it.
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  const card = await f.row();
+  expect(card.keptQuestion?.ended).toBe(true);
+  expect(card.decision?.source).toBe("conversation");
+  await f.send({ version: card.decision.version });
+  expect(f.sent.map(item => item.id)).toEqual(["worker"]);
+  expect(f.sent[0].text).toContain("한 줄로 해 주세요.");
+  // A coordination request from the same card goes to the coordinator.
+  const g = await fixture();
+  g.actors.worker.status = "closed";
+  const other = await g.row();
+  await g.send({ version: other.decision.version, action: "coordinate", recipientId: "coordinator", text: "이 세션 대신 처리해 줘" });
+  expect(g.sent.map(item => item.id)).toEqual(["coordinator"]);
+  // A closed session waiting on a permission or in error still takes nothing.
+  const h = await fixture();
+  h.actors.worker.status = "closed";
+  const waiting = await h.row();
+  h.actors.worker.attentionReason = "error";
+  await expect(h.send({ version: waiting.decision.version })).rejects.toThrow();
+  expect(h.sent).toEqual([]);
+});
+
+test("a reply to a closed session's card reads its record fresh, after a restart or when closing moved its timestamp", async () => {
+  // Codex on #81: the delivery read only the cache for a closed session, so an empty cache (plugin restart) or a new
+  // close timestamp turned every reply into "changed".
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  const card = await f.row();
+  const version = card.decision.version;
+  // Closing moved the timestamp after the card was shown: the cached excerpt no longer matches.
+  f.actors.worker.updatedAt = "2";
+  await f.row();
+  await f.send({ version, requestKey: "send-000000002" });
+  expect(f.sent.map(item => item.id)).toEqual(["worker"]);
+  // A restarted plugin: a new reader with nothing cached.
+  const g = await fixture();
+  g.actors.worker.status = "closed";
+  const shown = await g.row();
+  const restarted = new DecisionSender(g.prefs, g.notes, new ConversationReader());
+  await restarted.send(g.sdk, sendDecision.input.parse({ ...g.input, version: shown.decision.version, requestKey: "send-000000003" }));
+  expect(g.sent.map(item => item.id)).toEqual(["worker"]);
+});
+
+test("a session stopped on an error is marked on its row, so its card shows no reply box", async () => {
+  // Bugbot on #81: a listed closed session stopped on an error looked resting and offered a reply the server refuses.
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  f.actors.worker.attentionReason = "error";
+  const rows = await discoverSessions(f.sdk);
+  expect(rows.find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+  f.actors.worker.attentionReason = null;
+  expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBeUndefined();
+  f.actors.worker.status = "error";
+  expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+});
+
 test("asking a coordinator again sends a new recommendation request instead of matching the first", async () => {
   // Bugbot on #85: Ask again minted a new key, but the same card, version and text matched the first request.
   const f = await fixture();
