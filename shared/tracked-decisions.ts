@@ -140,16 +140,24 @@ function endedState(id:string, sessions:readonly SessionRow[]) {
   return status === "closed" || status === "error" ? status : undefined;
 }
 
+// A coordinator that is only resting (closed) wakes for the person's reply, so only an error stops it (2026-12-02: a
+// resting coordinator showed "replace the coordinator" and blocked ledger replies). A work session's card keeps the
+// redirect to the ledger owner when its session is closed.
+function coordinatorEndedState(id:string, sessions:readonly SessionRow[]) {
+  const row = sessions.find(s => s.id === id);
+  return row?.status === "error" || row?.stoppedOnError ? "error" as const : undefined;
+}
+
 export function trackedReplyRoute(item:RoutedTrackedDecision, coordinator:string|null, sessions:readonly SessionRow[], folders:ProjectFolders = {}):TrackedReplyRoute {
   if (item.where === "manager" || item.where === "human") {
     const owner = sourceCoordinatorRecipient(item,coordinator,sessions);
     if (!owner) return {targetId:null, recipientId:null, fallbackId:null, blocked:item.sourceCoordinatorId === undefined ? "no-coordinator" : "owner-unverified"};
-    const ended = endedState(owner,sessions);
+    const ended = coordinatorEndedState(owner,sessions);
     return {targetId:owner, recipientId:ended ? null : owner, fallbackId:null, ...(ended ? {blocked:ended} : {})};
   }
   if (item.where !== "session") return {targetId:null, recipientId:null, fallbackId:null};
   const candidate = trackedFallbackRecipient(item,coordinator,sessions);
-  const fallbackId = candidate && !endedState(candidate,sessions) ? candidate : null;
+  const fallbackId = candidate && !coordinatorEndedState(candidate,sessions) ? candidate : null;
   const blocked = (reason:TrackedReplyBlock, targetId:string|null = null):TrackedReplyRoute => ({targetId, recipientId:null, fallbackId, blocked:reason});
   if (!item.sessionId) return blocked("no-session");
   if (item.sessionHost) return blocked("other-host");

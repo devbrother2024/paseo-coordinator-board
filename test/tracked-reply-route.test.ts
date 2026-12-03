@@ -374,14 +374,23 @@ test("a same-folder session the board cannot check just now asks for another try
   expect(await f.reply(item, {recipientId: "elsewhere"})).toEqual({status: "sent"});
 });
 
-test("a closed coordinator never redirects a coordinator card", async () => {
+test("a resting (closed) coordinator takes its card's reply and wakes; one stopped on an error takes nothing", async () => {
+  // 2026-12-02: a coordinator that was only resting showed "replace the coordinator" and refused ledger replies.
   const f = await fixture([card("owner-card", {where: "manager", recommend: ["Delete"]})]);
   f.agents.set("operator", {project: "studio", status: "closed"});
   const {item, route} = await f.find("owner-card");
-  expect(route).toEqual({targetId: "operator", recipientId: null, fallbackId: null, blocked: "closed"});
-  expect(await f.reply(item, {recipientId: "operator"})).toEqual({status: "changed", reason: "recipient-closed"});
+  expect(route).toEqual({targetId: "operator", recipientId: "operator", fallbackId: null});
+  // A coordinator card is never redirected to another session.
   expect(await f.reply(item, {recipientId: "general", route: "coordinator"})).toEqual({status: "changed", reason: "recipient-changed"});
   expect(f.sent).toBeEmpty();
+  expect((await f.reply(item, {recipientId: "operator"})).status).toBe("sent");
+  expect(f.sent.map(entry => entry.id)).toEqual(["operator"]);
+  const g = await fixture([card("owner-card", {where: "manager", recommend: ["Delete"]})]);
+  g.agents.set("operator", {project: "studio", status: "error"});
+  const failed = await g.find("owner-card");
+  expect(failed.route).toEqual({targetId: "operator", recipientId: null, fallbackId: null, blocked: "error"});
+  expect(await g.reply(failed.item, {recipientId: "operator"})).toEqual({status: "changed", reason: "recipient-error"});
+  expect(g.sent).toBeEmpty();
 });
 
 test("a rotated or unverified ledger owner never receives a redirected reply", async () => {

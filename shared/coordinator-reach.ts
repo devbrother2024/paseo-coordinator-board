@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-// Why the board can or cannot hand something to a session. "ok" is the only state that takes board input.
+// Why the board can or cannot hand something to a session. "ok" and "closed" (resting) take what the person sends.
 export const coordinatorReachStates = ["ok", "closed", "error", "archived", "workspace-archived", "project-missing", "missing", "unknown"] as const;
 export type CoordinatorReachState = typeof coordinatorReachStates[number];
 export const coordinatorReachSchema = z.object({
@@ -20,11 +20,12 @@ export type ReachSdk = {
   projects: { list(): Promise<{ projects: ReachProject[] }> };
 };
 
-export const receivesBoardInput = (state: CoordinatorReachState) => state === "ok";
+// A closed session is resting: Paseo wakes it when a message arrives, so it takes what the person sends (2026-12-02).
+export const receivesBoardInput = (state: CoordinatorReachState) => state === "ok" || state === "closed";
 // A closed or failed session still shows its conversation. An archived workspace opens an empty screen.
 export const opensSession = (state: CoordinatorReachState) => state === "ok" || state === "closed" || state === "error" || state === "unknown";
 // A check that failed does not stop a reply: the session may be fine.
-export const blocksReplies = (state: CoordinatorReachState) => state !== "ok" && state !== "unknown";
+export const blocksReplies = (state: CoordinatorReachState) => state !== "ok" && state !== "closed" && state !== "unknown";
 
 // Sessions in the active list are neither archived nor in an archived workspace.
 export function listedSessionReach(status: string | null | undefined): CoordinatorReachState {

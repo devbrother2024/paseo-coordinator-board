@@ -57,6 +57,20 @@ test("pending approval, a busy session or a concurrent rotation prevents a diges
   expect(f.sent).toHaveLength(0);
 });
 
+test("a resting (closed) coordinator wakes for a person's request; one stopped on an error or waiting on a permission does not", async () => {
+  // 2026-12-02: a coordinator that was only resting refused requests ("ask while it is idle") and the board asked for a replacement.
+  const f = fixture();
+  (f.state as { status: string }).status = "closed";
+  await f.request();
+  expect(f.sent.map((s) => s.target)).toEqual(["primary"]);
+  (f.state as { attentionReason?: string }).attentionReason = "error";
+  await expect(f.request()).rejects.toThrow();
+  (f.state as { attentionReason?: string }).attentionReason = undefined;
+  f.state.pendingPermissions.push({});
+  await expect(f.request()).rejects.toThrow();
+  expect(f.sent).toHaveLength(1);
+});
+
 test("only a verified complete digest turn advances the host timestamp", async () => {
   const root = mkdtempSync(join(tmpdir(), "board-digest-"));
   try {
