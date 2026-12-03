@@ -54,6 +54,8 @@ import { shouldRefreshDigest } from "./digest-freshness";
 import { DigestFeedback, useDigestRequest } from "./digest-request";
 import { assignmentFailures, platformLabels } from "../shared/host-assignment";
 import { LedgerWarnings } from "./ledger-warnings";
+import { buildWorkItems } from "./work-items";
+import { WorkList } from "./work-list";
 
 type Actions = { sessionHostLabel?: string; coordinator?: string | null; onCoordinator?: (id: string | null) => void; changing?: boolean; onOpen?: (id: string) => void; onEdit: (id: string) => void };
 
@@ -428,6 +430,11 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
   const c = theme.colors;
   const assignmentNotice = !settings && snapshot?.assignmentNotice;
   const knownRepositories = useMemo(() => knownPullRepositories(snapshot), [snapshot]);
+  const workSummary = useMemo(() => snapshot ? buildWorkItems({
+    pullRequests: snapshot.pullRequests, holds, sessions: snapshot.sessions, notes: snapshot.notes,
+    trackedDecisions: snapshot.trackedDecisions, replyHistory: snapshot.replyHistory,
+    peers, peerHosts, coordinator: snapshot.coordinator, hostId, hostLabel, folders, inFilter, projectName, now,
+  }) : { items: [], totalCount: 0 }, [snapshot, holds, peers, peerHosts, hostId, hostLabel, folders, inFilter, projectName, now]);
   return (
     <KnownPullRepositories.Provider value={knownRepositories}>
     <View style={{ flex: 1, backgroundColor: c.surface0 }}>
@@ -554,6 +561,9 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
       {!settings && configured && filteredHistory.length>0 && <View>
         <ReplyHistory links={historyLinks} openRemote={onOpenHostSession} entries={filteredHistory} theme={theme} open={actions.onOpen} expanded={showHistory} onToggle={()=>setHistoryOpen(!showHistory)} />
       </View>}
+      {!settings && configured && snapshot && <WorkList items={workSummary.items} totalCount={workSummary.totalCount}
+        filtered={filters.size > 0} theme={theme} onOpen={actions.onOpen} onOpenHostSession={onOpenHostSession}
+        remoteSessionStates={workSessionStates} />}
       {!settings && snapshot && !configured && !snapshot.projects.length && <Text style={{ color: c.foregroundMuted }}>{t("표시할 세션이 없습니다. 워크스페이스에서 세션을 시작하면 여기에 나타납니다.", "Start a session in a workspace to see it here.")}</Text>}
       {!settings && configured && snapshot && <SessionProgress theme={theme} cards={visibleProjects.flatMap(project => project.cards)}
         peers={visiblePeers} peersLoading={peersLoading} hostLabel={hostLabel} projectName={projectName} open={actions.onOpen} openRemote={onOpenHostSession}>
