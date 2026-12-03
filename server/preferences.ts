@@ -5,7 +5,7 @@ import { z } from "zod";
 import { sessionLinkSchema } from "../shared/session-links";
 import {clarificationCard, clarificationEntry} from "../shared/clarifications";
 import { decisionSchema, decisionFields, decisionRequest } from "../shared/decision-actions";
-import { dispatchInputSchema, routePolicySchema, workerModeProvider } from "../shared/dispatch";
+import { dispatchInputSchema, projectExcludedProvidersSchema, projectRoutingSchema, routePolicySchema, workerModeProvider } from "../shared/dispatch";
 import { pullMergeActivity, repositoryOverride } from "../shared/prs";
 import { replyDetails } from "../shared/reply-history";
 import { factSchema } from "../shared/board-facts";
@@ -18,10 +18,11 @@ import { WORK_IMAGE_MIME_TYPES } from "../shared/work-images";
 import { conversationIdPattern } from "../shared/coordinator-tools";
 
 // A record the board cannot read is dropped by itself, so one bad entry never loses the others.
-function tolerantRecord<T extends z.ZodType>(entry: T) {
+function tolerantRecord<T extends z.ZodType>(entry: T, keySchema?: z.ZodString) {
   return z.record(z.string(), z.unknown()).default({}).catch({}).transform(saved => {
     const records: Record<string, z.output<T>> = {};
     for (const [key, value] of Object.entries(saved)) {
+      if (keySchema && !keySchema.safeParse(key).success) continue;
       const parsed = entry.safeParse(value);
       if (parsed.success) records[key] = parsed.data;
     }
@@ -114,6 +115,8 @@ const schema = z.object({
   judgments: z.record(z.string(), judgment.extend({ projectId: z.string(), requestedAt:z.string().optional() })),
   sessionLinks: z.record(z.string(), sessionLinkSchema).default({}),
   routing: routePolicySchema.default({}),
+  projectRouting: tolerantRecord(projectRoutingSchema.valueType, projectRoutingSchema.keyType),
+  projectExcludedProviders: tolerantRecord(projectExcludedProvidersSchema.valueType, projectExcludedProvidersSchema.keyType),
   excludedProviders: z.array(z.string().min(1).max(256)).default([]),
   usageRouting: z.boolean().default(true),
   routingRevision: z.number().int().nonnegative().default(0),
