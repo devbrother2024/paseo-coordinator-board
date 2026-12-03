@@ -36,7 +36,8 @@ const candidateList = z.array(routeChoiceSchema).min(1).max(12);
 export const routePolicySchema = z.partialRecord(gradeSchema, candidateList);
 const projectRoutePolicySchema = z.partialRecord(workerGradeSchema, candidateList);
 export const projectRoutingSchema = z.record(dispatchProjectId, projectRoutePolicySchema);
-export const projectExcludedProvidersSchema = z.record(dispatchProjectId, z.array(identifier));
+export const maxProjectExcludedProviders = 256;
+export const projectExcludedProvidersSchema = z.record(dispatchProjectId, z.array(identifier).max(maxProjectExcludedProviders));
 export const workspaceChoiceSchema = z.object({ id: identifier, projectId: dispatchProjectId, title: z.string() });
 export const dispatchInputSchema = z.strictObject({
   projectId: dispatchProjectId, workspaceId: identifier, grade: workerGradeSchema,

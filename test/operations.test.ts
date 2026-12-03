@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -146,6 +146,26 @@ test("initial setup requests only the diagnostics needed for its coordinator pre
   expect(calls).toEqual({ labels: 1, usage: 2, projects: 1 });
   expect(settings.usage).toBeDefined();
   expect(settings.providers.find((p: { id: string }) => p.id === "custom-agent")?.label).toBe("My Code Studio");
+});
+
+test("settings keep board defaults when Paseo cannot list projects", async () => {
+  const s = scenario();
+  s.store.change(scope => {
+    scope.workerModeOverrides = { codex: "auto-review" };
+    scope.routing.C = [alternate];
+    scope.projectRouting[projectId] = { C: [route] };
+  });
+  const healthy = await s.call(operationState, {});
+  const sdk = { ...s.paseo, projects: { list: async () => { throw Error("offline"); } } };
+  const partial = await s.call(operationState, {}, sdk);
+  expect(partial.routingProjectsUnavailable).toBe(true);
+  expect(partial.routingProjects).toBeUndefined();
+  expect(partial.projectRouting).toBeUndefined();
+  expect(partial.projectExcludedProviders).toBeUndefined();
+  for (const field of ["routing", "workerModeOverrides", "catalog", "providers", "usage", "displayUsage", "revision"]) {
+    expect(partial[field]).toEqual(healthy[field]);
+  }
+  expect((await s.call(operationState, {})).projectRouting[projectId]).toEqual({ C: [route] });
 });
 
 test("worker permission preferences apply to new sessions, retain creation receipts and cannot be elevated by an assignment", async () => {
@@ -574,6 +594,34 @@ test("excluding a provider preserves ordered overrides across reloads, and gates
   expect((await s.tool("plan_board_assignment",{})).routes.find(r=>r.grade==="C").route).toEqual(route);
   expect(s.store.read().routing.C).toEqual([route,alternate]);
   await expect(s.call(setProviderInclusion,{provider:"not-registered",included:false,expectedRevision:4})).rejects.toThrow(/실행기/);
+});
+
+test("preference reads discard only malformed project routing and provider exclusion entries", () => {
+  const s = scenario();
+  const path = join(s.dir, "scope.json");
+  const saved = {
+    ...s.store.read(), routing: { A: [route] }, routingRevision: 7,
+    projectRouting: { valid: { D: [alternate] }, broken: { D: [] }, "": { C: [route] } },
+    projectExcludedProviders: { valid: [123], broken: ["cursor"], "": ["codex"], oversized: Array(257).fill("codex") },
+  };
+  writeFileSync(path, JSON.stringify(saved));
+  const restored = s.store.read();
+  expect(restored).toMatchObject({ coordinator, routing: saved.routing, routingRevision: 7 });
+  expect(restored.projectRouting).toEqual({ valid: { D: [alternate] } });
+  expect(restored.projectExcludedProviders).toEqual({ broken: ["cursor"] });
+
+  writeFileSync(path, JSON.stringify({ ...saved, projectRouting: null, projectExcludedProviders: [] }));
+  expect(s.store.read()).toMatchObject({ projectRouting: {}, projectExcludedProviders: {}, routing: saved.routing });
+});
+
+test("adding a project exclusion at the limit leaves the saved list and revision intact", async () => {
+  const s = scenario();
+  const excluded = Array.from({ length: 256 }, (_, index) => "custom-" + index);
+  s.store.change(scope => { scope.projectExcludedProviders[projectId] = excluded; });
+  await expect(s.call(setProviderInclusion, { projectId, provider: "cursor", included: false, expectedRevision: 0 }))
+    .rejects.toThrow("256");
+  expect(s.store.read().projectExcludedProviders[projectId]).toEqual(excluded);
+  expect(s.store.read().routingRevision).toBe(0);
 });
 
 test("project provider exclusions gate all worker grades, preserve fallback order, and leave coordinator routing on the host", async () => {

@@ -12,7 +12,7 @@ import { SentRequestStore } from "./sent-requests";
 import { createHash } from "node:crypto";
 import { askDigest, operationState, requestWork, setProviderInclusion, setWorkerMode, setupCoordinator, updateRouting, workPlacementText } from "../shared/operations";
 import { archiveRetiredCoordinator, coordinatorPinSettings, pinCurrentCoordinator, retiredCoordinatorState, setCoordinatorAutoPin } from "../shared/operations";
-import { dispatchInputSchema, dispatchProjectId, includedCatalog, sameRoute, workerGradeSchema, effectiveWorkerMode, projectProviderExclusions, projectRouteOverrides, routingForProject } from "../shared/dispatch";
+import { dispatchInputSchema, dispatchProjectId, includedCatalog, maxProjectExcludedProviders, sameRoute, workerGradeSchema, effectiveWorkerMode, projectProviderExclusions, projectRouteOverrides, routingForProject } from "../shared/dispatch";
 import { placementFields } from "../shared/host-assignment";
 import {
   configForRoute,
@@ -48,7 +48,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
     return scope;
   }
   function requireManagedProject(projects: string[], projectId: string) {
-    if (!projects.includes(projectId)) throw new Error("이 호스트에서 관리하는 프로젝트를 선택해 주세요. Choose a managed project on this host.");
+    if (!projects.includes(projectId)) throw new Error("이 호스트에서 관리하는 프로젝트를 선택해 주세요. / Choose a managed project on this host.");
   }
   function register(server: PluginServerContext) {
     registerDispatchHosts(server, store, invalidate);
@@ -81,7 +81,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const [directory, usage, projectList] = await Promise.all([
         readProviderDirectory(paseo, undefined, settings, true),
         needUsage ? readAccountUsage(paseo) : undefined,
-        settings ? paseo.projects.list() : undefined,
+        settings ? paseo.projects.list().catch(() => null) : undefined,
       ]);
       // The host file adds display-only cards and reset passes. Routing uses Paseo's usage.
       const host = settings ? await readDisplayUsage(store.directory, directory.providers, usage ?? []) : null;
@@ -94,7 +94,9 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const coordinator = resolveRoute("M", scope.routing, catalog, false, scope.usageRouting ? usage : []);
       return {
         usage: host && usage ? host.usage : usage, usageRouting:scope.usageRouting,
-        ...(routingProjects && { routingProjects, workerModeOverrides: scope.workerModeOverrides, displayUsage: host?.display ?? [],
+        ...(settings && { workerModeOverrides: scope.workerModeOverrides, displayUsage: host?.display ?? [] }),
+        ...(projectList === null && { routingProjectsUnavailable: true as const }),
+        ...(routingProjects && { routingProjects,
           projectRouting: Object.fromEntries(Object.entries(scope.projectRouting).filter(([id]) => routingIds.has(id))),
           projectExcludedProviders: Object.fromEntries(Object.entries(scope.projectExcludedProviders).filter(([id]) => routingIds.has(id))),
         }),
@@ -133,7 +135,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         projectId ? paseo.projects.list() : undefined,
       ]);
       if (projectId && !projectList?.projects.some(p => p.projectId === projectId))
-        throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. Project not found on this host.");
+        throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
       if (!providers.some(p => p.provider === provider))
         throw new Error("현재 호스트에서 해당 실행기를 찾지 못했습니다. 목록을 새로 고쳐 주세요.");
       store.change(scope => {
@@ -144,7 +146,9 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         const wasIncluded = !excluded.includes(provider);
         if (wasIncluded === included) return;
         if (projectId && !included && scope.excludedProviders.includes(provider))
-          throw new Error("이 실행기는 호스트 설정에서 제외되어 있습니다. This provider is excluded on the host.");
+          throw new Error("이 실행기는 호스트 설정에서 제외되어 있습니다. / This provider is excluded on the host.");
+        if (projectId && !included && excluded.length >= maxProjectExcludedProviders)
+          throw new Error(`프로젝트마다 실행기를 최대 ${maxProjectExcludedProviders}개까지 제외할 수 있습니다. / A project can exclude up to ${maxProjectExcludedProviders} providers.`);
         const next = included ? excluded.filter(p => p !== provider) : [...excluded, provider];
         if (!projectId) scope.excludedProviders = next;
         else if (next.length) scope.projectExcludedProviders = { ...scope.projectExcludedProviders, [projectId]: next };
@@ -161,7 +165,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         projectId ? paseo.projects.list() : undefined,
       ]);
       if (projectId && !projectList?.projects.some(p => p.projectId === projectId))
-        throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. Project not found on this host.");
+        throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
       store.change((scope) => {
         if (scope.routingRevision !== input.expectedRevision)
           throw new Error("다른 화면에서 배정표가 바뀌었습니다. 새로 고친 뒤 다시 선택하세요.");
@@ -275,7 +279,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
   const plan = defineAgentTool({
     name: "plan_board_assignment",
     description:
-      "List managed projects and sessions. Pass the selected projectId and the task's platform (mac, windows, linux, or any) to choose a host and obtain its workspaces and model routes. Pass host by name only when the human specifies one. Report any placement error without creating a worker on another host. Set needsHooks for native hooks in both plan and assignment. Ask if the project is ambiguous.",
+      "List managed projects and sessions. Each project's model routes are in projects[].routes. The top-level routes field appears only when all returned projects share those routes. Pass the selected projectId and the task's platform (mac, windows, linux, or any) to choose a host and obtain its workspaces and model routes. Pass host by name only when the human specifies one. Report any placement error without creating a worker on another host. Set needsHooks for native hooks in both plan and assignment. Ask if the project is ambiguous.",
     input: z.strictObject({ needsHooks: z.boolean().optional(), projectId: dispatchProjectId.optional(), ...placementFields }),
     async execute({ needsHooks, projectId, platform, host }, { paseo, agent }) {
       const first = ownerScope(agent.id);
@@ -310,7 +314,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           return { id: p.projectId, title: p.projectCustomName || p.projectDisplayName, path: p.projectRootPath, routes };
         });
       if (selectedProject && !projects.length)
-        throw new Error("이 호스트에서 관리하는 프로젝트를 찾을 수 없습니다. Managed project not found on this host.");
+        throw new Error("이 호스트에서 관리하는 프로젝트를 찾을 수 없습니다. / Managed project not found on this host.");
       const sessions = rows
         .filter((r) => (!selectedProject || r.projectId === selectedProject) && isCurrentMembership(r, first) && isCurrentMembership(r, latest))
         .map(({ id, title, projectId, sourceProjectId, workspaceTitle, status, assignment }) => ({

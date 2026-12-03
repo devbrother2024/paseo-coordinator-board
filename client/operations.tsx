@@ -1,7 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
   operationState,
@@ -10,8 +10,8 @@ import {
   setProviderInclusion,
   setWorkerMode,
   updateRouting,
-  type Operations,
 } from "../shared/operations";
+import { canEditOperations, updateOperationsRead, type OperationsRead, type OperationsScope } from "./operations-read";
 import { resolveRoute } from "../shared/dispatch";
 import { Button, SessionChip, type Theme } from "./controls";
 import { PhotoComposer, usePhotoDraft } from "./photo-composer";
@@ -56,11 +56,11 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   const [selectedProject, setProject] = useState<string | null>(null);
   const view = settings ? "settings" : configured && !coordinator ? "setup" : null;
   const membership = settings && !scopeChanging ? projectMembershipKey : null;
-  const readScope = useMemo(() => {
-    if (!view || (view === "settings" && membership === null)) return null;
+  const readScope = useMemo<OperationsScope | null>(() => {
+    if (!view || (view === "settings" && scopeChanging)) return null;
     return { view, membership };
-  }, [view, membership]);
-  const [read, setRead] = useState<{ scope: NonNullable<typeof readScope>; data: Operations | null; loading: boolean } | null>(null);
+  }, [view, membership, scopeChanging]);
+  const [read, setRead] = useState<OperationsRead | null>(null);
   const data = read?.scope === readScope ? read.data : null;
   const loading = !!readScope && (read?.scope !== readScope || read.loading);
   const sendWork = useRpc(requestWork);
@@ -79,14 +79,16 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     generation = useRef(0);
   const delivery = useRef({ payload: "", key: "" });
   const fetchRef = useRef(fetchState);
-  fetchRef.current = fetchState;
   const activeSettings = useRef({ readScope, selectedProject });
-  activeSettings.current = { readScope, selectedProject };
+  useLayoutEffect(() => {
+    fetchRef.current = fetchState;
+    activeSettings.current = { readScope, selectedProject };
+  }, [fetchState, readScope, selectedProject]);
   const refresh = useCallback(async (clearError = true) => {
     if (!live.current || !readScope || activeSettings.current.readScope !== readScope) return;
     const token = ++generation.current;
     const matches = () => live.current && token === generation.current && activeSettings.current.readScope === readScope;
-    setRead(previous => ({ scope: readScope, data: previous?.scope === readScope ? previous.data : null, loading: true }));
+    setRead(previous => updateOperationsRead(previous, readScope, token, "loading"));
     try {
       // An older daemon may still accept only the original empty input.
       const result = readScope.view === "setup" ? await fetchRef.current({ view: "setup" }).catch(error => {
@@ -94,13 +96,14 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
         return fetchRef.current({});
       }) : await fetchRef.current({});
       if (matches()) {
-        setRead({ scope: readScope, data: result, loading: false });
+        setRead(previous => updateOperationsRead(previous, readScope, token, result));
+        if (result.routingProjectsUnavailable) setProject(null);
         if (clearError) setError("");
+        return result;
       }
-      return result;
     } catch (e) {
       if (matches()) {
-        setRead({ scope: readScope, data: null, loading: false });
+        setRead(previous => updateOperationsRead(previous, readScope, token, "failed"));
         setFeedbackArea("provider");
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -228,25 +231,27 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   const projectExclusions = routingSettings?.projectExclusions;
   const canEditProviders = !projectId || projectExclusions !== undefined;
   const settingsDisabled = busy || loading;
-  const renderedGeneration = generation.current;
   function settingsAreCurrent() {
-    return !!routingSettings && !settingsDisabled && renderedGeneration === generation.current
-      && activeSettings.current.readScope === readScope && activeSettings.current.selectedProject === projectId;
+    return !!routingSettings && !settingsDisabled && canEditOperations(read, projectId, activeSettings.current, generation.current);
   }
   if (settings) return <View style={{ gap: 14 }}>
     <FactReplyControls theme={theme} />
     <MergeJudgmentControls theme={theme} />
     <CoordinatorPinControls theme={theme} coordinator={coordinator} />
-    {data && (projects.length > 0 || projectUnavailable) && <View style={section}>
+    {data && (projects.length > 0 || projectUnavailable || data.routingProjectsUnavailable) && <View style={section}>
       <Text accessibilityRole="header" style={heading}>{t("배정 설정 범위", "Routing scope")}</Text>
       <View style={wrap}>
-        <Button theme={theme} label={t("보드 기본값", "Board defaults")} selected={!projectId} disabled={settingsDisabled} onPress={() => setProject(null)} />
+        <Button theme={theme} label={t("보드 기본값", "Board defaults")} selected={!projectId} disabled={settingsDisabled || data.routingProjectsUnavailable} onPress={() => setProject(null)} />
         {projects.map(p => (
           <Button key={p.id} theme={theme}
             label={projectNames.get(p.id) ?? p.title}
             selected={projectId === p.id} disabled={settingsDisabled} onPress={() => setProject(p.id)} />
         ))}
       </View>
+      {data.routingProjectsUnavailable && <Text accessibilityLiveRegion="polite" style={{ color: muted }}>{t(
+        "프로젝트 목록을 불러오지 못했습니다. 보드 기본값을 표시합니다. 프로젝트를 선택하려면 실행기·모델을 새로 고쳐 주세요.",
+        "Could not load projects. Showing board defaults. Refresh providers and models to choose a project.",
+      )}</Text>}
       {projectUnavailable && <Text accessibilityLiveRegion="polite" style={{ color: muted }}>{t(
         "이 프로젝트의 배정 설정을 사용할 수 없습니다. 다른 배정 범위를 선택해 주세요.",
         "Routing settings for this project are unavailable. Choose a routing scope.",

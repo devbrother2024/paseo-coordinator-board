@@ -16,6 +16,7 @@ export const operationState = defineRpc({
     usage: z.array(accountUsage).optional(), displayUsage: z.array(accountUsage).optional(), usageRouting: z.boolean().optional(),
     coordinatorMode: z.object({ id: z.string(), label: z.string() }).nullable(),
     routing: routePolicySchema,
+    routingProjectsUnavailable: z.literal(true).optional(),
     routingProjects: z.array(z.object({ id: dispatchProjectId, title: z.string(), path: z.string() })).optional(),
     projectRouting: projectRoutingSchema.optional(),
     projectExcludedProviders: projectExcludedProvidersSchema.optional(),
