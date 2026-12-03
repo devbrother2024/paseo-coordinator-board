@@ -14,6 +14,8 @@ import type { RemoteWorkSession, WorkSessionHost } from "./tracked-session-targe
 
 export const WORK_DONE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
+export type WorkSessionChipState = "running" | "human" | "idle" | "closed" | "error" | "unknown";
+
 export type WorkSessionChip = {
   key: string;
   id: string;
@@ -26,8 +28,19 @@ export type WorkSessionChip = {
   provider?: string | null;
   model?: string | null;
   running: boolean;
-  state: "running" | "human" | "idle" | "closed" | "error" | "other";
+  state: WorkSessionChipState;
 };
+
+export function workSessionChipStateLabel(state: WorkSessionChipState): BilingualText {
+  switch (state) {
+    case "running": return ["진행 중", "Running"];
+    case "human": return ["결정 대기", "Waiting"];
+    case "error": return ["오류", "Error"];
+    case "closed": return ["대화 종료", "Closed"];
+    case "idle": return ["대기", "Idle"];
+    case "unknown": return ["상태 미확인", "Status unknown"];
+  }
+}
 
 export function resolveWorkSessionChip(
   chip: WorkSessionChip,
@@ -40,7 +53,8 @@ export function resolveWorkSessionChip(
     serverId: match.host.serverId,
     hostLabel: match.host.label,
     running: match.running,
-    state: match.running ? "running" : "idle",
+    // Remote lookup only confirms whether the session is running; non-running may be idle, waiting, error, or closed.
+    state: match.running ? "running" : "unknown",
   };
 }
 
@@ -88,7 +102,7 @@ function chipState(session: SessionRow, lane: SessionRow["lane"] | "done"): Work
   if (session.stoppedOnError || session.status === "error") return "error";
   if (session.status === "closed") return "closed";
   if (session.status === "idle") return "idle";
-  return "other";
+  return "unknown";
 }
 
 function localChip(session: SessionRow, notes: Readonly<Record<string, Note>>, hostId: string | undefined, hostLabel: string): WorkSessionChip {
@@ -269,7 +283,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
           remoteTarget: remoteOwner,
           title: remoteOwner.id.slice(0, 8),
           running: false,
-          state: "other",
+          state: "unknown",
         });
       }
       linkedSessionIds.add(remoteOwner.id);

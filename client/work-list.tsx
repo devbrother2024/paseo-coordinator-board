@@ -5,7 +5,7 @@ import { Button, SessionChip, type Theme } from "./controls";
 import { GitHubPullLink } from "./github-pull-link";
 import { useBoardLanguage, type Translate } from "./language";
 import { findRemoteWorkSessionState, type WorkSessionHost, type WorkSessionStates } from "./tracked-session-targets";
-import { groupWorkItems, resolveWorkSessionChip, type WorkItem, type WorkSessionChip, type WorkStatusGroup } from "./work-items";
+import { groupWorkItems, resolveWorkSessionChip, workSessionChipStateLabel, type WorkItem, type WorkSessionChip, type WorkStatusGroup } from "./work-items";
 
 const INITIAL_GROUP_LIMIT = 8;
 const LOAD_MORE_STEP = 12;
@@ -23,17 +23,7 @@ function statusColor(status: WorkStatus, theme: Theme) {
 }
 
 function sessionChipLabel(chip: WorkSessionChip, t: Translate) {
-  const stateLabel = chip.state === "running"
-    ? t("진행 중", "Running")
-    : chip.state === "human"
-      ? t("결정 대기", "Waiting")
-      : chip.state === "error"
-        ? t("오류", "Error")
-        : chip.state === "closed"
-          ? t("대화 종료", "Closed")
-          : chip.state === "idle"
-            ? t("대기", "Idle")
-            : null;
+  const stateLabel = t(...workSessionChipStateLabel(chip.state));
   const runtime = [chip.provider, chip.model && chip.model !== chip.provider ? chip.model : null].filter(Boolean).join(" / ");
   return [chip.title, runtime || null, chip.hostLabel || null, stateLabel].filter(Boolean).join(" · ");
 }

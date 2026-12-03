@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { WORK_DONE_WINDOW_MS, buildWorkItems, groupWorkItems, resolveWorkSessionChip, type WorkItemsInput } from "../client/work-items";
+import { WORK_DONE_WINDOW_MS, buildWorkItems, groupWorkItems, resolveWorkSessionChip, workSessionChipStateLabel, type WorkItemsInput } from "../client/work-items";
 import { findRemoteWorkSessionState } from "../client/tracked-session-targets";
 import type { RemoteGroup } from "../client/remote-running";
 import type { SessionRow } from "../shared/contract";
@@ -449,7 +449,8 @@ describe("buildWorkItems", () => {
     expect(chip.remote).toBe(true);
     expect(chip.remoteTarget?.hosts.map(h => h.serverId)).toEqual(["peer-a", "peer-b"]);
 
-    // Lookup finds the idle session on the second host (peer-b) and resolves the chip cleanly.
+    // Lookup finds the non-running session on the second host (peer-b) and resolves the chip cleanly.
+    // Because remote lookup only reports running vs non-running, non-running must stay "unknown" (never mislabeled "idle").
     const match = await findRemoteWorkSessionState(chip.remoteTarget!, async (host, id) =>
       host === "peer-b" && id === "worker-on-second-host" ? { running: false } : null,
     );
@@ -458,7 +459,12 @@ describe("buildWorkItems", () => {
     expect(resolved.serverId).toBe("peer-b");
     expect(resolved.hostLabel).toBe("East host");
     expect(resolved.remoteTarget).toBeUndefined();
-    expect(resolved.state).toBe("idle");
+    expect(resolved.state).toBe("unknown");
+    expect(workSessionChipStateLabel(resolved.state)).toEqual(["상태 미확인", "Status unknown"]);
+
+    const resolvedRunning = resolveWorkSessionChip(chip, { host: peerHosts[1]!, running: true });
+    expect(resolvedRunning.state).toBe("running");
+    expect(workSessionChipStateLabel(resolvedRunning.state)).toEqual(["진행 중", "Running"]);
 
     // Ambiguous (found on both hosts) or missing returns undefined so navigation stays disabled.
     const ambiguous = await findRemoteWorkSessionState(chip.remoteTarget!, async () => ({ running: false }));
