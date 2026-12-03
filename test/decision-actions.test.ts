@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sendDecision, type DecisionInput } from "../shared/decision-actions";
-import { requestRecommendation } from "../shared/recommendation";
-import { registerRecommendation } from "../server/recommendation";
+import { ADVICE_WAIT_MS, requestRecommendation } from "../shared/recommendation";
+import { recommendationPrompt, registerRecommendation } from "../server/recommendation";
 import { ConversationReader } from "../server/conversation";
 import { decorateDecision, DecisionSender } from "../server/decisions";
 import { discoverSessions } from "../server/discovery";
@@ -484,4 +484,88 @@ test("a session stopped on an error is marked on its row, so its card shows no r
   expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBeUndefined();
   f.actors.worker.status = "error";
   expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+});
+
+test("asking a coordinator again sends a new recommendation request instead of matching the first", async () => {
+  // Bugbot on #85: Ask again minted a new key, but the same card, version and text matched the first request.
+  const f = await fixture();
+  const card = await f.row();
+  const ask = (attempt: number, requestKey: string) => f.send({ version: card.decision.version, action: "coordinate", recipientId: "coordinator",
+    text: recommendationPrompt("worker", "ko", attempt), requestKey });
+  await ask(1, "advice-000000001");
+  await ask(1, "advice-000000002");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(1);
+  await ask(2, "advice-000000003");
+  const sent = f.sent.filter(item => item.id === "coordinator");
+  expect(sent).toHaveLength(2);
+  expect(sent[1].text).toContain("다시 요청(2번째)");
+  expect(recommendationPrompt("worker", "en", 3)).toContain("Asked again (3rd time)");
+  expect(recommendationPrompt("worker", "ko")).not.toContain("다시 요청");
+});
+
+test("a new recommendation request after the board reopens is numbered from what the host sent, and a retry is not", async () => {
+  // Codex on #85: a reopened board counted from 1 again, repeated an earlier request's text and nothing was sent.
+  const f = await fixture();
+  let handler;
+  registerRecommendation({handle(contract, fn) { handler = fn; }}, f.sender);
+  const request = (requestKey: string) => handler(requestRecommendation.input.parse({ sessionId:"worker", projectId:"project",
+    version:f.input.version, requestKey, coordinator:"coordinator", language:"ko" }), {paseo:f.sdk});
+  const age = () => f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  await request("advice-first-0001");
+  // Pressed again within the wait (a fresh key from a reopened board): the same request, nothing new is sent.
+  await request("advice-early-0009");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(1);
+  // The board reopened after the wait: a fresh view, a fresh key, no memory of the first request.
+  age();
+  await request("advice-after-0002");
+  const sent = f.sent.filter(item => item.id === "coordinator");
+  expect(sent).toHaveLength(2);
+  expect(sent[0].text).not.toContain("다시 요청");
+  expect(sent[1].text).toContain("다시 요청(2번째)");
+  // A retry of the same request matches its first delivery instead of becoming a third.
+  await request("advice-after-0002");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(2);
+  age();
+  await request("advice-third-0003");
+  expect(f.sent.filter(item => item.id === "coordinator").at(-1).text).toContain("다시 요청(3번째)");
+});
+
+test("a fresh recommendation key after the wait confirms the pending attempt before sending another", async () => {
+  const f = await fixture();
+  let handler;
+  const register = (sender: DecisionSender) => registerRecommendation({handle(_contract, fn) { handler = fn; }}, sender);
+  const request = (requestKey: string, language: "ko" | "en" = "ko") => handler(requestRecommendation.input.parse({
+    sessionId: "worker", projectId: "project", version: f.input.version, requestKey, coordinator: "coordinator", language,
+  }), {paseo: f.sdk});
+  const age = () => f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  register(f.sender);
+  await request("advice-first-0001");
+  age();
+  f.state.loseReceipt = true;
+  await expect(request("advice-second-0002")).rejects.toThrow("전송 결과");
+  const pending = f.sent[1];
+  expect(pending.text).toContain("다시 요청(2번째)");
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("pending");
+
+  age();
+  f.state.loseReceipt = false;
+  register(new DecisionSender(f.prefs, f.notes, new ConversationReader()));
+  const visible = f.timelines.coordinator.pop();
+  await expect(request("advice-unconfirmed-0003")).rejects.toThrow("이전 전송 결과를 확인하지 못했습니다");
+  expect(f.sent).toHaveLength(2);
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("pending");
+  f.timelines.coordinator.push(visible);
+  const recovered = await request("advice-reopened-0004", "en");
+  expect(recovered.messageId).toBe(pending.messageId);
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("sent");
+  expect(f.sent).toHaveLength(2);
+
+  const next = await request("advice-third-0005", "en");
+  expect(next.messageId).not.toBe(pending.messageId);
+  expect(f.sent).toHaveLength(3);
+  expect(f.sent[2].text).toContain("Asked again (3rd time)");
 });
