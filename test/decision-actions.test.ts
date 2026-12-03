@@ -9,7 +9,7 @@ import { sendDecision, type DecisionInput } from "../shared/decision-actions";
 import { ADVICE_WAIT_MS, requestRecommendation } from "../shared/recommendation";
 import { recommendationPrompt, registerRecommendation } from "../server/recommendation";
 import { ConversationReader } from "../server/conversation";
-import { decorateDecision, DecisionSender } from "../server/decisions";
+import { decorateDecision, DecisionSender, messageUuid } from "../server/decisions";
 import { discoverSessions } from "../server/discovery";
 import { NoteStore } from "../server/notes";
 import { PreferenceStore } from "../server/preferences";
@@ -568,4 +568,31 @@ test("a fresh recommendation key after the wait confirms the pending attempt bef
   expect(next.messageId).not.toBe(pending.messageId);
   expect(f.sent).toHaveLength(3);
   expect(f.sent[2].text).toContain("Asked again (3rd time)");
+});
+
+test("a sent recommendation alias still resolves to its original delivery after the wait", async () => {
+  const f = await fixture();
+  let handler;
+  registerRecommendation({handle(_contract, fn) { handler = fn; }}, f.sender);
+  const request = (requestKey: string) => handler(requestRecommendation.input.parse({
+    sessionId: "worker", projectId: "project", version: f.input.version, requestKey, coordinator: "coordinator", language: "en",
+  }), {paseo: f.sdk});
+  const first = await request("advice-original-0001");
+  const alias = "advice-reopened-0002";
+  // The host deduplicates the click and saves the alias even if the client loses this RPC response.
+  await request(alias);
+  expect(f.prefs.read().decisionReceipts[messageUuid(alias)]).toMatchObject({status: "sent", messageId: first.messageId});
+
+  f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  expect(await request(alias)).toEqual(first);
+  expect(f.sent).toHaveLength(1);
+
+  const next = await request("advice-new-0003");
+  expect(next.messageId).not.toBe(first.messageId);
+  expect(f.sent).toHaveLength(2);
+  expect(f.sent[1].text).toContain("Asked again (2nd time)");
+  expect(await request(alias)).toEqual(first);
+  expect(f.sent).toHaveLength(2);
 });

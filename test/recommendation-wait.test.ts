@@ -34,12 +34,11 @@ test("the next recommendation request is counted from the card version's request
   };
   // A request matched to a, kept under its own key, is still request a.
   receipts.alias = { ...receipts.a, messageId: "a" } as typeof receipts.a;
-  // Past the wait: the next number. A retry of request b gets b's number back.
-  expect(nextRecommendationAttempt(receipts, "worker-1", "v1", undefined, now)).toBe(3);
-  expect(nextRecommendationAttempt(receipts, "worker-1", "v1", "b", now)).toBe(2);
-  expect(nextRecommendationAttempt(receipts, "worker-1", "v3", undefined, now)).toBe(1);
+  // Past the wait: the next number for a new key.
+  expect(nextRecommendationAttempt(receipts, "worker-1", "v1", now)).toBe(3);
+  expect(nextRecommendationAttempt(receipts, "worker-1", "v3", now)).toBe(1);
   // Within the wait of the latest request: the same request.
   receipts.b.activity.at = new Date(now - ADVICE_WAIT_MS + 1000).toISOString();
-  expect(nextRecommendationAttempt(receipts, "worker-1", "v1", undefined, now)).toBe(2);
-  expect(nextRecommendationAttempt({}, "worker-1", "v1", undefined, now)).toBe(1);
+  expect(nextRecommendationAttempt(receipts, "worker-1", "v1", now)).toBe(2);
+  expect(nextRecommendationAttempt({}, "worker-1", "v1", now)).toBe(1);
 });

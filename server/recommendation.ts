@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { nextRecommendationAttempt, pendingRecommendationPrompt, requestRecommendation } from "../shared/recommendation";
+import { nextRecommendationAttempt, requestRecommendation, savedRecommendationPrompt } from "../shared/recommendation";
 import { messageUuid, type DecisionSender } from "./decisions";
 
 // `attempt` above 1 marks a request asked again after no recommendation came. It also makes the text differ, so the
@@ -21,9 +21,9 @@ export function registerRecommendation(server: PluginServerContext, decisions: D
   server.handle(requestRecommendation, (input, { paseo }) => {
     const receipts = decisions.receipts();
     const own = messageUuid(input.requestKey);
-    const text = pendingRecommendationPrompt(receipts, input.sessionId, input.version, own)
+    const text = savedRecommendationPrompt(receipts, input.sessionId, input.version, own)
       ?? recommendationPrompt(input.sessionId, input.language,
-        nextRecommendationAttempt(receipts, input.sessionId, input.version, own, Date.now()));
+        nextRecommendationAttempt(receipts, input.sessionId, input.version, Date.now()));
     return decisions.send(paseo, {
       projectId: input.projectId,
       sessionId: input.sessionId,
