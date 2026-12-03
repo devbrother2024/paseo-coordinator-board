@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { nextRecommendationAttempt, requestRecommendation } from "../shared/recommendation";
+import { nextRecommendationAttempt, pendingRecommendationPrompt, requestRecommendation } from "../shared/recommendation";
 import { messageUuid, type DecisionSender } from "./decisions";
 
 // `attempt` above 1 marks a request asked again after no recommendation came. It also makes the text differ, so the
@@ -18,16 +18,20 @@ export function recommendationPrompt(sessionId: string, language: "ko" | "en", a
 }
 
 export function registerRecommendation(server: PluginServerContext, decisions: DecisionSender) {
-  server.handle(requestRecommendation, (input, { paseo }) => decisions.send(paseo, {
-    projectId: input.projectId,
-    sessionId: input.sessionId,
-    version: input.version,
-    requestKey: input.requestKey,
-    recipientId: input.coordinator,
-    action: "coordinate",
-    // Numbered from what this host already sent for the card, so a reopened board does not repeat an earlier request
-    // after the wait, and a press within the wait is the same request.
-    text: recommendationPrompt(input.sessionId, input.language,
-      nextRecommendationAttempt(decisions.receipts(), input.sessionId, input.version, messageUuid(input.requestKey), Date.now())),
-  }));
+  server.handle(requestRecommendation, (input, { paseo }) => {
+    const receipts = decisions.receipts();
+    const own = messageUuid(input.requestKey);
+    const text = pendingRecommendationPrompt(receipts, input.sessionId, input.version, own)
+      ?? recommendationPrompt(input.sessionId, input.language,
+        nextRecommendationAttempt(receipts, input.sessionId, input.version, own, Date.now()));
+    return decisions.send(paseo, {
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      version: input.version,
+      requestKey: input.requestKey,
+      recipientId: input.coordinator,
+      action: "coordinate",
+      text,
+    });
+  });
 }

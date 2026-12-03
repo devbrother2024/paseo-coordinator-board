@@ -531,3 +531,41 @@ test("a new recommendation request after the board reopens is numbered from what
   await request("advice-third-0003");
   expect(f.sent.filter(item => item.id === "coordinator").at(-1).text).toContain("다시 요청(3번째)");
 });
+
+test("a fresh recommendation key after the wait confirms the pending attempt before sending another", async () => {
+  const f = await fixture();
+  let handler;
+  const register = (sender: DecisionSender) => registerRecommendation({handle(_contract, fn) { handler = fn; }}, sender);
+  const request = (requestKey: string, language: "ko" | "en" = "ko") => handler(requestRecommendation.input.parse({
+    sessionId: "worker", projectId: "project", version: f.input.version, requestKey, coordinator: "coordinator", language,
+  }), {paseo: f.sdk});
+  const age = () => f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  register(f.sender);
+  await request("advice-first-0001");
+  age();
+  f.state.loseReceipt = true;
+  await expect(request("advice-second-0002")).rejects.toThrow("전송 결과");
+  const pending = f.sent[1];
+  expect(pending.text).toContain("다시 요청(2번째)");
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("pending");
+
+  age();
+  f.state.loseReceipt = false;
+  register(new DecisionSender(f.prefs, f.notes, new ConversationReader()));
+  const visible = f.timelines.coordinator.pop();
+  await expect(request("advice-unconfirmed-0003")).rejects.toThrow("이전 전송 결과를 확인하지 못했습니다");
+  expect(f.sent).toHaveLength(2);
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("pending");
+  f.timelines.coordinator.push(visible);
+  const recovered = await request("advice-reopened-0004", "en");
+  expect(recovered.messageId).toBe(pending.messageId);
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("sent");
+  expect(f.sent).toHaveLength(2);
+
+  const next = await request("advice-third-0005", "en");
+  expect(next.messageId).not.toBe(pending.messageId);
+  expect(f.sent).toHaveLength(3);
+  expect(f.sent[2].text).toContain("Asked again (3rd time)");
+});

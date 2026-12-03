@@ -27,14 +27,27 @@ export function adviceStatus(requestedAt: number | null, now: number): "none" | 
 export const RECOMMENDATION_OPENINGS = ["결정 카드 한 건만 검토해 주세요.", "Review only this decision card:"] as const;
 export const isRecommendationRequest = (text: string) => RECOMMENDATION_OPENINGS.some(opening => text.includes(opening));
 
-type SentRequest = { sessionId: string; version: string; messageId?: string; activity?: { coordinator?: boolean; answer?: string; at?: string } };
+type RecommendationReceipt = {
+  sessionId: string; version: string; status?: "pending" | "sent"; messageId?: string;
+  activity?: { coordinator?: boolean; answer?: string; at?: string };
+};
+
+// Reuse the saved text (including its attempt and language) so the sender can verify the original message in the
+// timeline, even when the board has reopened with a new key after the wait.
+export function pendingRecommendationPrompt(receipts: Record<string, RecommendationReceipt>, sessionId: string, version: string, own: string) {
+  const candidates = receipts[own] ? [receipts[own]] : Object.values(receipts);
+  return candidates.find(receipt =>
+    receipt.status === "pending" && receipt.sessionId === sessionId && receipt.version === version &&
+    receipt.activity?.coordinator && isRecommendationRequest(receipt.activity.answer ?? ""),
+  )?.activity?.answer;
+}
 
 // Which numbered request this one is, from what the host already sent for the same card version (Codex on #85: a
 // reopened board counted from 1 again and repeated an earlier text, so nothing was sent). Counted on the host, so a
 // reopened board keeps the number. While the latest request is within the wait, a new press is that same request
 // (same number, same text, so delivery matches it instead of sending twice). After the wait it is the next number.
 // A retry of one request (`own`, its message id) is not counted, so it gets its first number back.
-export function nextRecommendationAttempt(receipts: Record<string, SentRequest>, sessionId: string, version: string, own: string | undefined,
+export function nextRecommendationAttempt(receipts: Record<string, RecommendationReceipt>, sessionId: string, version: string, own: string | undefined,
   now: number) {
   // A request matched to an earlier one is kept under its own key pointing at that message (`messageId`), so requests
   // are counted by the message they sent.
