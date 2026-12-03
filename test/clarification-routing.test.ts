@@ -75,6 +75,31 @@ test("PR questions require a current review item and select a single verified wo
   expect(clarificationRecipient(card, view)).toBeNull();
 });
 
+test("a resting coordinator takes a card question when it can receive person input", async () => {
+  // The destination refresh used to reject every closed session before canTakePersonInput.
+  const resting = fixture();
+  resting.worker.status = "running";
+  resting.actors.coordinator.status = "closed";
+  await resting.sender.send(resting.sdk, { ...resting.request, recipientId: "coordinator" });
+  expect(resting.calls.map(c => c.id)).toEqual(["coordinator"]);
+
+  const waiting = fixture();
+  waiting.worker.status = "running";
+  waiting.actors.coordinator.status = "closed";
+  waiting.actors.coordinator.pendingPermissions = [{ id: "wait" }];
+  await expect(waiting.sender.send(waiting.sdk, { ...waiting.request, recipientId: "coordinator" })).rejects.toThrow(
+    "질문을 받을 수 있는 대기 중인 세션을 확인해 주세요.",
+  );
+  expect(waiting.calls).toBeEmpty();
+
+  const worker = fixture();
+  worker.actors.worker.status = "closed";
+  await expect(worker.sender.send(worker.sdk, worker.request)).rejects.toThrow(
+    "질문을 받을 수 있는 대기 중인 세션을 확인해 주세요.",
+  );
+  expect(worker.calls).toBeEmpty();
+});
+
 test("a source update, revoked project, or changed recipient during refresh cannot create a receipt", async () => {
   for (const change of [
     f => { f.actors.worker.updatedAt = "r2"; },

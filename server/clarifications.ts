@@ -192,12 +192,18 @@ export class ClarificationSender {
         !destination ||
         destination.id !== input.recipientId ||
         destination.archivedAt ||
-        destination.internal || destination.status==="closed" || destination.status==="error"
+        destination.internal ||
+        destination.status === "error"
       )
         throw Error("질문을 받을 수 있는 대기 중인 세션을 확인해 주세요.");
       const view = await this.getView(sdk, input.card);
       const target = clarificationTarget(input.card, view);
       if (!target || target.recipientId !== input.recipientId) throw Error(changed);
+      // A resting coordinator still takes a question the person wrote. A closed work session does not.
+      const coordinatorTarget =
+        target.recipientId === view.coordinator || target.recipientId === target.sourceCoordinatorId;
+      if (destination.status === "closed" && !(coordinatorTarget && canTakePersonInput(destination, false)))
+        throw Error("질문을 받을 수 있는 대기 중인 세션을 확인해 주세요.");
       const original = sourceQuestion(input.card);
       const source = target.sourceHost ? undefined : view.sessions.find((s) =>
         s.id === target.sourceSessionId && s.projectId === (original?.projectId ?? input.card.projectId)
