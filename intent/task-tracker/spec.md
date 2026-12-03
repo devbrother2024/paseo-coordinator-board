@@ -115,4 +115,103 @@ Intent: [intent.md](intent.md)
 
 ## 6. 열린 질문 (제안 답)
 
-- PR-2에서 도입할 선택적 작업 저장소(`tasks.json`)와 기존 외부 프로젝트 트래커 중 무엇을 정본으로 삼을지는 다중 프로바이더 시험 뒤 결정한다(현재는 읽기 전용 미리보기만 제공).
+- PR-2에서 도입한 선택적 작업 저장소(`tasks.json`)와 기존 외부 프로젝트 트래커 중 무엇을 정본으로 삼을지는 다중 프로바이더 시험 뒤 결정한다.
+
+---
+
+## 7. PR-2 확장 계약: 작업 저장소, 상위·하위 롤업, 화면 직접 편집
+
+승인: 2026-12-03 유지관리자(세션)
+상태: 승인
+
+### 7.1 범위
+
+- 2단계(PR-2)는 별도 파일 `tasks.json` 저장소(`shared/tasks.ts`, `server/tasks.ts`), 상위·하위 작업 1단계 구조와 상태 롤업, 화면에서 작업 만들기·편집, 세션이나 PR에서 **task로 만들기**, 설정의 **열린 PR 모두 가져오기**를 다룬다.
+- `scope.json`과 `shared/coordinator-contract.ts`(코디네이터 도구 계약 1번)는 변경하지 않는다. 코디네이터 도구 연동은 PR-3 범위다.
+
+### 7.2 저장 형식 (`$PASEO_HOME/plugin-data/coordinator-board/tasks.json`)
+
+```json
+{
+  "version": 1,
+  "prefix": "T",
+  "next": 3,
+  "tasks": [
+    {
+      "key": "T-1",
+      "title": "작업 제목",
+      "description": "",
+      "externalNote": "현재 상태 한 줄 메모",
+      "internalNote": "",
+      "status": "in-progress",
+      "statusBy": "person",
+      "statusRule": "rollup",
+      "projectId": "proj-alpha",
+      "parent": null,
+      "tags": [],
+      "links": {
+        "sessions": [{ "sessionId": "worker-1", "serverId": "host-b", "role": "worker", "by": "person" }],
+        "pulls": [{ "repo": "owner/alpha", "number": 12, "by": "person" }],
+        "documents": [],
+        "urls": [],
+        "decisions": []
+      },
+      "dismissed": [],
+      "version": 1,
+      "createdAt": "2026-12-03T01:00:00.000Z",
+      "updatedAt": "2026-12-03T01:00:00.000Z"
+    }
+  ]
+}
+```
+
+- **버전과 마이그레이션 여지**: 최상위 `version: 1`을 두고 `parseStoredTasks`를 거쳐 읽는다. 현재 버전보다 큰 `version`을 만나면 `fileError: "unsupported-version"`을 돌려주고 쓰기를 거부해 신버전 파일을 덮어쓰지 않는다.
+- **깨진 항목 격리**: `tasks` 배열을 항목별로 `taskSchema.safeParse`한다. 깨진 항목은 건너뛰고 `skippedCount`로만 보고하며, 읽을 수 있는 나머지 작업은 정상 표시한다. 건너뛴 항목의 `key` 번호도 `next` 계산에 반영해 번호 충돌을 막는다.
+- **원자적 저장과 경로 안전**: 임시 파일(`flag: "wx"`, `mode: 0o600`)에 쓴 뒤 `renameSync`로 교체한다. `openNoFollowSync`와 `lstatSync`로 심볼릭 링크 대상에 대한 읽기와 쓰기를 모두 거부한다(`fileError: "unsafe-path"`, `error: "file-unwritable"`).
+- **제어·양방향 문자 정제**: `title`, `externalNote`, 가져온 PR 제목은 저장 전에 제어 문자와 양방향 제어 문자를 공백으로 치환하고 최대 200자로 자른다. 문서 경로는 정규화된 상대 경로만, URL은 `http(s)`만 허용한다.
+- **낙관적 동시성**: 수정 시 `expectedVersion`이 현재 `version`과 다르면 `{ ok: false, error: "conflict", current }`를 돌려주어 초안을 보존한 채 최신 내용을 확인하게 한다.
+- **상한**: 활성 작업 최대 2,000건(`MAX_ACTIVE_TASKS`).
+
+### 7.3 상위·하위 작업과 롤업 (`shared/tasks.ts`)
+
+- **깊이 1단계 제한**: 이미 `parent`가 있는 작업 아래에 자식을 둘 수 없고, 이미 자식이 있는 작업을 다른 작업의 하위로 옮길 수 없으며, 자기 자신을 상위로 지정할 수 없다.
+- **상위 작업은 PR 금지**: 자식이 있는 작업은 `links.pulls`를 가질 수 없고(`parent-cannot-have-pulls`), 이미 PR이 연결된 작업 아래에는 자식을 둘 수 없다.
+- **상위 상태 롤업 순서(`rollupTaskStatus`)**:
+  1. 모든 자식이 `canceled` → `canceled`
+  2. 모든 자식이 `done` 또는 `canceled` → `done`
+  3. 자식 중 `in-progress`가 하나라도 있으면 → `in-progress`
+  4. 자식 중 `for-review`가 하나라도 있으면 → `for-review`
+  5. `done`과 `queued`(또는 `canceled`)가 섞였으면 → `in-progress`
+  6. 그 밖은 → `queued`
+- 자식이 있는 상위 작업의 상태는 직접 수정할 수 없다(`parent-status-derived`). 자식 생성·수정·이동 시 영향받는 상위 작업의 `status`(`statusBy: "rule"`, `statusRule: "rollup"`)와 `closedAt`이 함께 갱신된다.
+
+### 7.4 RPC 계약 (`shared/tasks.ts`, `index.server.ts`)
+
+- `board.tasks`: 저장된 작업 목록, `prefix`, `skippedCount`, `fileError` 조회.
+- `board.save-task`: 작업 생성(`key` 생략, `title` 필수)과 수정(`key`, `expectedVersion` 필수). 결과는 `{ ok: true, task }` 또는 `{ ok: false, error, current? }`.
+- `board.import-open-pull-tasks`: 열린 PR 목록을 받아 아직 어떤 작업에도 연결되지 않은 PR만 작업으로 일괄 생성(멱등, 이미 연결된 PR은 `skippedExisting`으로 집계).
+
+### 7.5 화면 병합, 중복 제거, 편집 (`client/work-items.ts`, `client/task-items.ts`, `client/work-list.tsx`, `client/task-editor.tsx`)
+
+- **발견된 줄과의 중복 제거**: 저장된 작업(하위 작업 포함)에 연결된 PR(`pullKey`)과 세션(`[serverId, sessionId]`)은 PR-1의 발견된 줄에서 빼고 저장된 작업 한 줄로 합친다. 저장된 작업 줄에는 연결된 PR·세션의 실시간 칩, 막힘 표시, 활성 결정 건수(`trackedCoverage`로 이중 집계 방지)를 함께 표시한다.
+- **작업 만들기와 편집**: **작업** 섹션 머리에서 **새 작업**, 각 저장된 작업 줄에서 **편집**과 **하위 작업 추가**를 연다. 하위 작업은 상위 작업 아래 들여 쓰고 상위에 `완료/전체`(`done/total`) 배지를 보인다.
+- **세션이나 PR에서 task로 만들기**: 발견된 작업 줄, 세션 칸반 카드, PR 카드에서 이미 연결된 작업이 없으면 **task로 만들기**(PR-1 상태 규칙으로 초기 상태를 채움)를, 이미 연결되어 있으면 `T-n · 작업` 편집 버튼을 보인다.
+- **열린 PR 모두 가져오기**: 설정 화면에서 아직 작업에 연결되지 않은 열린 PR 수를 보여 주고 한 번에 가져온다.
+
+### 7.6 PR-2 요구사항과 시험
+
+| 요구 | 내용 | 시험 |
+|---|---|---|
+| R8 | 상위·하위 롤업(`rollupTaskStatus`)이 6단계 우선순위와 `done/total` 집계를 정확히 계산하고, 고아·자기참조 상위를 안전하게 무시한다 | `test/task-rollup.test.ts`: `rollupTaskStatus` 묶음 |
+| R9 | `TaskStore`가 단조 키 생성(`T-1`, `T-2`), `closedAt` 생명주기, 낙관적 동시성 충돌(`conflict` + `current`), `0o600` 원자적 쓰기를 보장한다 | `test/tasks.test.ts`: `creates tasks...`, `rejects stale expectedVersion...` |
+| R10 | 깊이 1단계 제한, 상위 작업 PR 금지, 상위 상태 직접 수정 거부, 자식 변경 시 상위 롤업 동기화가 서버에서 강제된다 | `test/tasks.test.ts`: `enforces parent/child depth 1...` |
+| R11 | 깨진 항목 하나가 나머지 유효 작업 로드를 막지 않고 `skippedCount`와 키 번호 충돌 방지를 유지하며, 신버전·깨진 JSON·심볼릭 링크는 덮어쓰지 않고 거부한다 | `test/tasks.test.ts`: `skips individual corrupted task records...`, `refuses to overwrite...`, `rejects symbolic links...` |
+| R12 | 열린 PR 일괄 가져오기가 멱등하게 동작하고 제어·양방향 문자를 정제하며, 서버 RPC가 `scope.json`과 코디네이터 도구 계약을 건드리지 않는다 | `test/tasks.test.ts`: `imports open pull requests idempotently...`, `server registration exposes task RPCs...`, `test/coordinator-contract.test.ts` |
+| R13 | 저장된 작업(상위·하위 포함)과 발견된 PR·세션 줄이 중복 없이 한 줄로 합쳐지고, 프로젝트 필터에서 자식이 맞으면 상위 작업이 롤업과 함께 유지된다 | `test/work-items.test.ts`: `merges saved tasks with discovered PRs and sessions...`, `keeps parent task visible under project filter...` |
+| R14 | 세션·PR·발견된 작업에서 만드는 초안이 PR-1 상태 규칙(`sessionWorkStatus`, `pullWorkStatus`)을 재사용하고, 한국어 오류 문구에 em dash가 없다 | `test/task-rollup.test.ts`: `parsePullInput and client task helpers` 묶음 |
+
+### 7.7 PR-2 버린 설계
+
+- **`scope.json` 안에 `tasks` 키를 넣는 방식**: `scope.json`은 이미 호스트 설정·판단·이력이 모여 있어 크고, 어떤 변경이든 전체 파일을 다시 쓴다. 별도 `tasks.json`으로 분리해 롤백 시 구버전 보드가 파일을 무시하게 하고 `scope.json` 회귀 위험을 없앴다.
+- **PR-2에서 코디네이터 `board_action`에 `list_tasks`·`save_task`를 같이 넣는 방식**: 저장소·편집 UI 검증과 코디네이터 도구 안내·배정 자동 생성(PR-3)을 분리해야 리뷰와 되돌리기가 작고 명확하다.
+

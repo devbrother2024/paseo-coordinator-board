@@ -6,7 +6,8 @@ import type { ProjectFolders } from "../shared/project-folders";
 import type { PullRequestItem, PullRequestView } from "../shared/prs";
 import type { ReplyEntry } from "../shared/reply-history";
 import { pullKey, trackedCoverage, type TrackedDecision, type TrackedDecisionView } from "../shared/tracked-decisions";
-import { combineWorkStatus, pullWorkStatus, sessionWorkStatus, settledPullWorkStatus, WORK_STATUS_LIST_ORDER, type BilingualText, type SessionStatusInput, type WorkStatus } from "../shared/work-status";
+import { childrenByParent, taskRollups, type TaskRecord, type TaskRollup } from "../shared/tasks";
+import { combineWorkStatus, pullWorkStatus, sessionWorkStatus, settledPullWorkStatus, WORK_STATUS_LIST_ORDER, WORK_STATUS_META, type BilingualText, type SessionStatusInput, type WorkStatus } from "../shared/work-status";
 import { matchesWorkspace } from "../shared/workspace-pull";
 import { judgedOwnerSession, ledgerPullSession } from "./pull-work-session";
 import type { RemoteGroup } from "./remote-running";
@@ -21,6 +22,8 @@ export type WorkSessionChip = {
   id: string;
   serverId?: string;
   remote: boolean;
+  // True when a saved task links a session not currently present on this host/peers.
+  unavailable?: boolean;
   // Unverified remote candidate hosts; must resolve via findRemoteWorkSessionState before navigating.
   remoteTarget?: RemoteWorkSession;
   title: string;
@@ -60,7 +63,7 @@ export function resolveWorkSessionChip(
 
 export type WorkItem = {
   key: string;
-  kind: "pull" | "session" | "settled";
+  kind: "task" | "pull" | "session" | "settled";
   title: string;
   status: WorkStatus;
   blocked?: boolean;
@@ -68,9 +71,15 @@ export type WorkItem = {
   projectIds: (string | null)[];
   projectLabel: string;
   pull?: { repo: string; number: number };
+  pulls?: { repo: string; number: number }[];
   sessions: WorkSessionChip[];
   decisionCount: number;
   updatedAt?: string;
+  task?: TaskRecord;
+  taskKey?: string;
+  externalNote?: string;
+  rollup?: TaskRollup;
+  children?: WorkItem[];
 };
 
 export type WorkItemsInput = {
@@ -86,6 +95,7 @@ export type WorkItemsInput = {
   hostId?: string;
   hostLabel: string;
   folders?: ProjectFolders;
+  tasks?: readonly TaskRecord[];
   inFilter: (projectId: string | null) => boolean;
   projectName: (projectId: string | null) => string;
   now?: number;
@@ -94,6 +104,7 @@ export type WorkItemsInput = {
 export type WorkItemSummary = {
   items: WorkItem[];
   totalCount: number;
+  openPullItems: WorkItem[];
 };
 
 function chipState(session: SessionRow, lane: SessionRow["lane"] | "done"): WorkSessionChip["state"] {
@@ -151,7 +162,11 @@ function latestIso(dates: readonly (string | undefined)[]): string | undefined {
   return latest;
 }
 
-function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: WorkItem[]; matchesFilter: (item: WorkItem, inFilter: (id: string | null) => boolean) => boolean } {
+function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): {
+  all: WorkItem[];
+  openPullReadyForReview: Set<string>;
+  matchesFilter: (item: WorkItem, inFilter: (id: string | null) => boolean) => boolean;
+} {
   const {
     pullRequests, holds = new Map(), sessions, notes, trackedDecisions, replyHistory = [],
     peers = [], peerHosts = [], coordinator, hostId, hostLabel, folders = {}, projectName, now = Date.now(),
@@ -162,6 +177,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
   const decidingRecords = placeMergeCards(records, pullRequests, holds).deciding;
   const coveredSessionKeys = new Set<string>();
   const openPullKeys = new Set<string>();
+  const openPullReadyForReview = new Set<string>();
   const all: WorkItem[] = [];
 
   for (const pr of pullRequests?.items ?? []) {
@@ -296,6 +312,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
 
     const covered = trackedCoverage(matchedDeciding);
     const prDecision = pullSignal.status === "for-review" && pr.lane === "review" && !covered.pullKeys.has(pKey) ? 1 : 0;
+    if (pullSignal.status === "for-review" && pr.lane === "review") openPullReadyForReview.add(pKey);
     const sessionDecisions = linkedSessions.filter(entry =>
       (entry.input.lane === "human" || entry.input.nativePending) && !covered.sessionIds.has(entry.id),
     ).length;
@@ -401,30 +418,302 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
   const matchesFilter = (item: WorkItem, inFilter: (id: string | null) => boolean) =>
     item.projectIds.some(inFilter);
 
-  return { all, matchesFilter };
+  return { all, openPullReadyForReview, matchesFilter };
+}
+
+function sortWorkItems(items: WorkItem[]): WorkItem[] {
+  return [...items].sort((a, b) => {
+    if (b.decisionCount !== a.decisionCount) return b.decisionCount - a.decisionCount;
+    const aBlocked = a.blocked ? 1 : 0;
+    const bBlocked = b.blocked ? 1 : 0;
+    if (bBlocked !== aBlocked) return bBlocked - aBlocked;
+    const aMs = a.updatedAt ? Date.parse(a.updatedAt) : -Infinity;
+    const bMs = b.updatedAt ? Date.parse(b.updatedAt) : -Infinity;
+    if (bMs !== aMs) return bMs - aMs;
+    return a.title.localeCompare(b.title);
+  });
+}
+
+function buildSavedTaskItems(
+  input: Omit<WorkItemsInput, "inFilter">,
+  discovered: readonly WorkItem[],
+  openPullReadyForReview: ReadonlySet<string>,
+): {
+  topLevel: WorkItem[];
+  coveredPullKeys: Set<string>;
+  coveredSessionKeys: Set<string>;
+} {
+  const {
+    tasks = [],
+    pullRequests,
+    holds = new Map(),
+    sessions,
+    notes,
+    trackedDecisions,
+    peers = [],
+    peerHosts = [],
+    hostId,
+    hostLabel,
+    projectName,
+  } = input;
+  if (!tasks.length) {
+    return { topLevel: [], coveredPullKeys: new Set(), coveredSessionKeys: new Set() };
+  }
+
+  const records = trackedDecisions?.items ?? [];
+  const decidingRecords = placeMergeCards(records, pullRequests, holds).deciding;
+  const openPrByKey = new Map<string, PullRequestItem>();
+  for (const pr of pullRequests?.items ?? []) {
+    const pKey = pullKey(pr.repo, pr.number);
+    if (!openPrByKey.has(pKey)) openPrByKey.set(pKey, pr);
+  }
+
+  const discoveredByPull = new Map<string, WorkItem>();
+  for (const item of discovered) {
+    if (!item.pull) continue;
+    const pKey = pullKey(item.pull.repo, item.pull.number);
+    if (!discoveredByPull.has(pKey) || item.kind === "pull") {
+      discoveredByPull.set(pKey, item);
+    }
+  }
+
+  const rollups = taskRollups(tasks);
+  const childMap = childrenByParent(tasks);
+  const taskKeys = new Set(tasks.map(task => task.key));
+  const coveredPullKeys = new Set<string>();
+  const coveredSessionKeys = new Set<string>();
+
+  const buildLeafOrParent = (task: TaskRecord): WorkItem => {
+    const chips: WorkSessionChip[] = [];
+    const chipKeys = new Set<string>();
+    const linkedSessionIds = new Set<string>();
+    const linkedSessionInputs: { id: string; input: SessionStatusInput }[] = [];
+    const activityDates: (string | undefined)[] = [task.updatedAt];
+
+    const pushChip = (chip: WorkSessionChip) => {
+      if (chipKeys.has(chip.key)) return;
+      chipKeys.add(chip.key);
+      chips.push(chip);
+      linkedSessionIds.add(chip.id);
+      coveredSessionKeys.add(chip.key);
+      if (!chip.serverId) coveredSessionKeys.add(JSON.stringify(["", chip.id]));
+    };
+
+    for (const link of task.links.sessions) {
+      const isLocalHost = !link.serverId || (!!hostId && link.serverId === hostId);
+      const targetKey = JSON.stringify([isLocalHost ? (hostId ?? "") : link.serverId!, link.sessionId]);
+      coveredSessionKeys.add(targetKey);
+      if (isLocalHost) coveredSessionKeys.add(JSON.stringify(["", link.sessionId]));
+
+      const matchedLocal = sessions.find(s =>
+        s.id === link.sessionId && (isLocalHost ? !s.serverId : s.serverId === link.serverId),
+      );
+      if (matchedLocal) {
+        const chip = localChip(matchedLocal, notes, hostId, hostLabel);
+        pushChip(chip);
+        linkedSessionInputs.push({ id: matchedLocal.id, input: sessionStatusInput(matchedLocal, notes) });
+        activityDates.push(matchedLocal.activityAt);
+        continue;
+      }
+
+      if (!isLocalHost && link.serverId) {
+        const peerGroup = peers.find(g => g.host.serverId === link.serverId);
+        const peerRow = peerGroup?.rows.find(r => r.sessionId === link.sessionId);
+        if (peerGroup && peerRow) {
+          pushChip({
+            key: JSON.stringify([peerGroup.host.serverId, link.sessionId]),
+            id: link.sessionId,
+            serverId: peerGroup.host.serverId,
+            remote: true,
+            title: peerRow.title || link.sessionId.slice(0, 8),
+            hostLabel: peerGroup.host.label,
+            running: true,
+            state: "running",
+          });
+          continue;
+        }
+        const host = peerHosts.find(h => h.serverId === link.serverId);
+        if (host) {
+          pushChip({
+            key: JSON.stringify(["remote-candidate", link.sessionId, [host.serverId]]),
+            id: link.sessionId,
+            remote: true,
+            remoteTarget: { kind: "remote", id: link.sessionId, hosts: [host] },
+            title: link.sessionId.slice(0, 8),
+            hostLabel: host.label,
+            running: false,
+            state: "unknown",
+          });
+          continue;
+        }
+      }
+
+      pushChip({
+        key: targetKey,
+        id: link.sessionId,
+        ...(link.serverId && !isLocalHost ? { serverId: link.serverId } : {}),
+        remote: !isLocalHost,
+        unavailable: true,
+        title: link.sessionId.slice(0, 8),
+        hostLabel: isLocalHost ? hostLabel : undefined,
+        running: false,
+        state: "unknown",
+      });
+    }
+
+    const pulls = task.links.pulls.map(p => ({ repo: p.repo, number: p.number }));
+    const linkedDiscovered: WorkItem[] = [];
+    for (const pull of pulls) {
+      const pKey = pullKey(pull.repo, pull.number);
+      coveredPullKeys.add(pKey);
+      const disc = discoveredByPull.get(pKey);
+      if (disc) {
+        linkedDiscovered.push(disc);
+        activityDates.push(disc.updatedAt);
+        for (const chip of disc.sessions) {
+          pushChip(chip);
+          const localMatch = sessions.find(s => JSON.stringify([s.serverId ?? hostId ?? "", s.id]) === chip.key);
+          if (localMatch && !linkedSessionInputs.some(entry => entry.id === localMatch.id)) {
+            linkedSessionInputs.push({ id: localMatch.id, input: sessionStatusInput(localMatch, notes) });
+          }
+        }
+      }
+    }
+
+    const rollup = rollups.get(task.key);
+    const childRecords = childMap.get(task.key) ?? [];
+    const childItems = sortWorkItems(childRecords.map(buildLeafOrParent));
+    const status: WorkStatus = rollup ? rollup.status : task.status;
+
+    let blocked = false;
+    let decisionCount = 0;
+    let reason: BilingualText = WORK_STATUS_META[status].label;
+
+    if (rollup) {
+      reason = [`하위 작업 ${rollup.done}/${rollup.total} 완료`, `${rollup.done}/${rollup.total} subtasks done`];
+    } else {
+      const linkedPullKeys = new Set(pulls.map(p => pullKey(p.repo, p.number)));
+      const openPrReadyKeys = new Set<string>();
+      for (const pull of pulls) {
+        const pKey = pullKey(pull.repo, pull.number);
+        if (openPullReadyForReview.has(pKey)) {
+          openPrReadyKeys.add(pKey);
+        }
+      }
+
+      const matchedDeciding = decidingRecords.filter(item => {
+        const matchesAnyPull = pulls.some(pull => {
+          const pr = openPrByKey.get(pullKey(pull.repo, pull.number));
+          if (pr) {
+            if (item.kind === "merge" && !openPrReadyKeys.has(pullKey(pr.repo, pr.number))) return false;
+            return decisionMatchesPull(item, pr);
+          }
+          const target = item.matchedPull ?? item.mergeTarget ?? item.pullTarget;
+          return !!target && target.repo === pull.repo && target.number === pull.number;
+        });
+        return matchesAnyPull
+          || (!!item.sessionId && linkedSessionIds.has(item.sessionId))
+          || (!!item.matchedSessionId && linkedSessionIds.has(item.matchedSessionId));
+      });
+
+      const covered = trackedCoverage(matchedDeciding);
+      const prDecisions = [...openPrReadyKeys].filter(pKey => !covered.pullKeys.has(pKey)).length;
+      const sessionDecisions = linkedSessionInputs.filter(entry =>
+        (entry.input.lane === "human" || entry.input.nativePending) && !covered.sessionIds.has(entry.id),
+      ).length;
+      decisionCount = matchedDeciding.length + prDecisions + sessionDecisions;
+
+      const blockedPull = linkedDiscovered.find(d => d.blocked);
+      const firstSessionSignal = linkedSessionInputs.length ? sessionWorkStatus(linkedSessionInputs[0]!.input) : undefined;
+      blocked = Boolean(blockedPull || linkedSessionInputs.some(entry => sessionWorkStatus(entry.input).blocked));
+      if (linkedDiscovered.length) {
+        reason = (blockedPull ?? linkedDiscovered[0]!).reason;
+      } else if (firstSessionSignal) {
+        reason = firstSessionSignal.reason;
+      } else if (linkedPullKeys.size > 0) {
+        reason = WORK_STATUS_META[status].label;
+      }
+    }
+
+    return {
+      key: "task:" + task.key,
+      kind: "task",
+      title: task.title,
+      status,
+      ...(blocked ? { blocked: true } : {}),
+      reason,
+      projectIds: [task.projectId],
+      projectLabel: projectName(task.projectId),
+      ...(pulls[0] ? { pull: pulls[0] } : {}),
+      ...(pulls.length ? { pulls } : {}),
+      sessions: chips,
+      decisionCount,
+      updatedAt: latestIso(activityDates),
+      task,
+      taskKey: task.key,
+      ...(task.externalNote ? { externalNote: task.externalNote } : {}),
+      ...(rollup ? { rollup } : {}),
+      ...(childItems.length ? { children: childItems } : {}),
+    };
+  };
+
+  const topLevelTasks = tasks.filter(task => !task.parent || !taskKeys.has(task.parent) || task.parent === task.key);
+  const topLevel = topLevelTasks.map(buildLeafOrParent);
+
+  return { topLevel, coveredPullKeys, coveredSessionKeys };
 }
 
 export function buildWorkItems(input: WorkItemsInput): WorkItemSummary {
   const { inFilter, projectName, ...rest } = input;
-  const { all, matchesFilter } = buildAllWorkItems({ ...rest, projectName });
-  const items = all
-    .filter(item => matchesFilter(item, inFilter))
-    .map(item => {
+  const { all: discovered, openPullReadyForReview, matchesFilter } = buildAllWorkItems({ ...rest, projectName });
+  const openPullItems = discovered.filter(item => item.kind === "pull");
+
+  const { topLevel: savedItems, coveredPullKeys, coveredSessionKeys } = buildSavedTaskItems(
+    { ...rest, projectName },
+    discovered,
+    openPullReadyForReview,
+  );
+
+  const uncoveredDiscovered = discovered.filter(item => {
+    if (item.pull && coveredPullKeys.has(pullKey(item.pull.repo, item.pull.number))) {
+      return false;
+    }
+    if (item.kind === "session") {
+      const hasCoveredSession = item.sessions.some(chip =>
+        coveredSessionKeys.has(chip.key) || (!chip.serverId && coveredSessionKeys.has(JSON.stringify(["", chip.id]))),
+      );
+      if (hasCoveredSession) return false;
+    }
+    return true;
+  });
+
+  const combined = [...savedItems, ...uncoveredDiscovered];
+
+  const filtered = combined.flatMap<WorkItem>(item => {
+    const selfMatches = matchesFilter(item, inFilter);
+    if (item.children?.length) {
+      const matchingChildren = item.children.filter(child => matchesFilter(child, inFilter));
+      if (!selfMatches && !matchingChildren.length) return [];
+      const visibleChildren = selfMatches ? item.children : matchingChildren;
       const matchedProject = item.projectIds.find(inFilter) ?? item.projectIds[0] ?? null;
       const label = projectName(matchedProject);
-      return label === item.projectLabel ? item : { ...item, projectLabel: label };
-    })
-    .sort((a, b) => {
-      if (b.decisionCount !== a.decisionCount) return b.decisionCount - a.decisionCount;
-      const aBlocked = a.blocked ? 1 : 0;
-      const bBlocked = b.blocked ? 1 : 0;
-      if (bBlocked !== aBlocked) return bBlocked - aBlocked;
-      const aMs = a.updatedAt ? Date.parse(a.updatedAt) : -Infinity;
-      const bMs = b.updatedAt ? Date.parse(b.updatedAt) : -Infinity;
-      if (bMs !== aMs) return bMs - aMs;
-      return a.title.localeCompare(b.title);
-    });
-  return { items, totalCount: all.length };
+      return [{
+        ...item,
+        ...(label === item.projectLabel ? {} : { projectLabel: label }),
+        children: visibleChildren,
+      }];
+    }
+    if (!selfMatches) return [];
+    const matchedProject = item.projectIds.find(inFilter) ?? item.projectIds[0] ?? null;
+    const label = projectName(matchedProject);
+    return [label === item.projectLabel ? item : { ...item, projectLabel: label }];
+  });
+
+  return {
+    items: sortWorkItems(filtered),
+    totalCount: combined.length,
+    openPullItems,
+  };
 }
 
 export type WorkStatusGroup = {

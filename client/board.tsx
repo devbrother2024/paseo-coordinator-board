@@ -55,17 +55,23 @@ import { DigestFeedback, useDigestRequest } from "./digest-request";
 import { assignmentFailures, platformLabels } from "../shared/host-assignment";
 import { LedgerWarnings } from "./ledger-warnings";
 import { buildWorkItems } from "./work-items";
-import { WorkList } from "./work-list";
+import { TaskImportSetting, WorkList } from "./work-list";
+import { TaskEditor } from "./task-editor";
+import { draftFromPull, draftFromSession, draftFromWorkItem, findTaskForSession, openPullImportCandidates, taskLookupIndexes, type TaskDraft } from "./task-items";
+import type { BoardTasksView, ImportOpenPullTasksInput, ImportOpenPullTasksResult, SaveBoardTaskResult, SaveTaskInput, TaskRecord } from "../shared/tasks";
 
 type Actions = { sessionHostLabel?: string; coordinator?: string | null; onCoordinator?: (id: string | null) => void; changing?: boolean; onOpen?: (id: string) => void; onEdit: (id: string) => void };
 
 export type BoardViewProps = Actions & {
   theme: Theme; layout: PluginScreenProps["layout"]; hostLabel: string; hostId?: string; onOpenHostSession?: (serverId: string, agentId: string) => void;
   readiness?: BoardReadiness | null; snapshot: Snapshot | null; error: string | null; loading: boolean; updatedAt: Date | null;
+  tasksView?: BoardTasksView | null;
+  onSaveTask?: (input: SaveTaskInput) => Promise<SaveBoardTaskResult>;
+  onImportOpenPulls?: (pulls: ImportOpenPullTasksInput["pulls"]) => Promise<ImportOpenPullTasksResult>;
   onRefresh: () => void; onProject?: (id: string, enabled: boolean) => void;
 };
 
-export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostId, onOpenHostSession, error, loading, updatedAt, onRefresh, onProject, ...actions }: BoardViewProps) {
+export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImportOpenPulls, theme, layout, hostLabel, hostId, onOpenHostSession, error, loading, updatedAt, onRefresh, onProject, ...actions }: BoardViewProps) {
   const { t, language } = useBoardLanguage();
   const { human, projects } = useMemo(() => snapshot ? projectCards(snapshot) : { human: [], projects: [] }, [snapshot]);
   const activeProjects = useMemo(() => snapshot?.projects.filter(p => !p.missing) ?? [], [snapshot?.projects]);
@@ -317,6 +323,13 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
     }
     return { owner, source: target && { kind: "unavailable" } };
   }
+  const [taskModal, setTaskModal] = useState<{ mode: "create"; draft?: TaskDraft } | { mode: "edit"; key: string } | null>(null);
+  const savedTasks = tasksView?.tasks ?? [];
+  const canWriteTasks = Boolean(onSaveTask && tasksView && !tasksView.fileError);
+  const taskIndexes = useMemo(() => taskLookupIndexes(savedTasks, hostId), [savedTasks, hostId]);
+  const taskForSession = (session: NonNullable<typeof snapshot>["sessions"][number]) =>
+    findTaskForSession(taskIndexes, session.id, session.serverId, hostId);
+  const editingTask = taskModal?.mode === "edit" ? savedTasks.find(item => item.key === taskModal.key) : undefined;
   // Who takes a merge card's change request: the PR's work session, or the coordinator.
   function changeTarget(pr: PullRequestItem) {
     const recipient = changeRequestRecipient(pr, snapshot?.sessions ?? [], snapshot?.coordinator ?? null);
@@ -352,8 +365,26 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
     // The owner the coordinator named on another host comes first; otherwise the ledger card's remote session.
     const remoteTarget = judgedOwnerSession(pr, peerHosts, linkedIds) ?? (fromLedger?.kind === "remote" ? fromLedger : undefined);
     const remoteSession = remoteTarget && onOpenHostSession ? {...remoteTarget, states: workSessionStates, fresh: freshWorkSessionStates, open: onOpenHostSession} : undefined;
+    const linkedTask = taskIndexes.byPullKey.get(pullKey(pr.repo, pr.number));
+    const pullDraftSessions = workSessions.map(link => {
+      const localMatch = snapshot?.sessions.find(s => JSON.stringify([s.serverId ?? hostId, s.id]) === link.key);
+      if (localMatch) return { sessionId: localMatch.id, ...(localMatch.serverId ? { serverId: localMatch.serverId } : {}) };
+      const parsedKey = (() => { try { const [srv] = JSON.parse(link.key) as [string, string]; return srv && srv !== hostId ? srv : undefined; } catch { return undefined; } })();
+      return { sessionId: link.id, ...(parsedKey ? { serverId: parsedKey } : {}) };
+    });
     return <PullRequestCard key={JSON.stringify([pr.url,projectId])} pr={pr} projectId={projectId} theme={theme} priorityLabel={priority} workSessions={workSessions} remoteSession={remoteSession} hold={pullHold(pr)}
       remoteElsewhere={seenElsewhere(holdDetails, pr, remoteTarget?.id)}
+      linkedTask={linkedTask}
+      onEditTask={canWriteTasks ? task => setTaskModal({ mode: "edit", key: task.key }) : undefined}
+      onCreateTask={canWriteTasks ? () => setTaskModal({
+        mode: "create",
+        draft: draftFromPull(pr, {
+          projectId: projectId || null,
+          hold: pullHold(pr),
+          runningOnBranch: workSessions.some(link => link.running),
+          sessions: pullDraftSessions,
+        }),
+      }) : undefined}
       changeRecipient={decision && snapshot ? changeTarget(pr) : undefined} onRefresh={onRefresh}
       onChangeRequested={sent => {
         if (rowKey) remember({ rowKey, actionKey: changeReceiptKey(pr, sent.headSha, sent.requestKey), projectIds: scope, status: "sent", kind: "change-request",
@@ -427,14 +458,22 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
     }
     activeRows.set(key, <DecisionEditingRow rowKey={key} position={position} onEditing={onEditing}>{content}</DecisionEditingRow>);
   });
+  const createTaskFromSession = (session: NonNullable<typeof snapshot>["sessions"][number]) => {
+    const hasDecision = deciding.some(item => item.matchedSessionId === session.id || item.sessionId === session.id);
+    setTaskModal({ mode: "create", draft: draftFromSession(session, snapshot?.notes[session.id], { hasDecisionCard: hasDecision }) });
+  };
   const c = theme.colors;
   const assignmentNotice = !settings && snapshot?.assignmentNotice;
   const knownRepositories = useMemo(() => knownPullRepositories(snapshot), [snapshot]);
   const workSummary = useMemo(() => snapshot ? buildWorkItems({
     pullRequests: snapshot.pullRequests, holds, sessions: snapshot.sessions, notes: snapshot.notes,
     trackedDecisions: snapshot.trackedDecisions, replyHistory: snapshot.replyHistory,
-    peers, peerHosts, coordinator: snapshot.coordinator, hostId, hostLabel, folders, inFilter, projectName, now,
-  }) : { items: [], totalCount: 0 }, [snapshot, holds, peers, peerHosts, hostId, hostLabel, folders, inFilter, projectName, now]);
+    peers, peerHosts, coordinator: snapshot.coordinator, hostId, hostLabel, folders, tasks: savedTasks, inFilter, projectName, now,
+  }) : { items: [], totalCount: 0, openPullItems: [] }, [snapshot, holds, peers, peerHosts, hostId, hostLabel, folders, savedTasks, inFilter, projectName, now]);
+  const importCandidates = useMemo(
+    () => openPullImportCandidates(workSummary.openPullItems, savedTasks),
+    [workSummary.openPullItems, savedTasks],
+  );
   return (
     <KnownPullRepositories.Provider value={knownRepositories}>
     <View style={{ flex: 1, backgroundColor: c.surface0 }}>
@@ -506,6 +545,14 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
       </View>}
       {settings && snapshot && configured && <SessionLinks projects={activeProjects} theme={theme} onChange={onRefresh} />}
       {settings && pullRequests && !!configured && <PullRequestSettings view={pullRequests} names={names} theme={theme} refresh={onRefresh} />}
+      {settings && configured && onImportOpenPulls && tasksView && (
+        <TaskImportSetting
+          candidates={importCandidates}
+          disabled={Boolean(tasksView.fileError)}
+          theme={theme}
+          onImport={onImportOpenPulls}
+        />
+      )}
       {settings && hostId && <>
         <BoardHosts current={{ id: hostId, label: hostLabel }} settings theme={theme} open={onOpenHostSession} />
         <BoardHosts current={{ id: hostId, label: hostLabel }} settings={false} theme={theme} open={onOpenHostSession} />
@@ -561,9 +608,32 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
       {!settings && configured && filteredHistory.length>0 && <View>
         <ReplyHistory links={historyLinks} openRemote={onOpenHostSession} entries={filteredHistory} theme={theme} open={actions.onOpen} expanded={showHistory} onToggle={()=>setHistoryOpen(!showHistory)} />
       </View>}
-      {!settings && configured && snapshot && <WorkList items={workSummary.items} totalCount={workSummary.totalCount}
-        filtered={filters.size > 0} theme={theme} onOpen={actions.onOpen} onOpenHostSession={onOpenHostSession}
-        remoteSessionStates={workSessionStates} />}
+      {!settings && (configured || savedTasks.length > 0 || Boolean(tasksView?.fileError)) && snapshot && <WorkList
+        items={workSummary.items}
+        totalCount={workSummary.totalCount}
+        filtered={filters.size > 0}
+        theme={theme}
+        onOpen={actions.onOpen}
+        onOpenHostSession={onOpenHostSession}
+        remoteSessionStates={workSessionStates}
+        canWriteTasks={canWriteTasks}
+        fileError={tasksView?.fileError}
+        skippedCount={tasksView?.skippedCount ?? 0}
+        onNewTask={() => setTaskModal({ mode: "create" })}
+        onEditTask={task => setTaskModal({ mode: "edit", key: task.key })}
+        onCreateSubtask={parentTask => setTaskModal({
+          mode: "create",
+          draft: {
+            title: "",
+            projectId: parentTask.projectId,
+            status: "queued",
+            parent: parentTask.key,
+            pulls: [],
+            sessions: [],
+          },
+        })}
+        onCreateFromItem={item => setTaskModal({ mode: "create", draft: draftFromWorkItem(item) })}
+      />}
       {!settings && snapshot && !configured && !snapshot.projects.length && <Text style={{ color: c.foregroundMuted }}>{t("표시할 세션이 없습니다. 워크스페이스에서 세션을 시작하면 여기에 나타납니다.", "Start a session in a workspace to see it here.")}</Text>}
       {!settings && configured && snapshot && <SessionProgress theme={theme} cards={visibleProjects.flatMap(project => project.cards)}
         peers={visiblePeers} peersLoading={peersLoading} hostLabel={hostLabel} projectName={projectName} open={actions.onOpen} openRemote={onOpenHostSession}>
@@ -572,10 +642,25 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
           records={hostWideRecords.filter(item => !waitingMerges.has(item.key))} waiting={hostWideRecords.filter(unlisted)} renderWaiting={renderWaitingMerge}
           decisions={byProject.get(null) ?? 0} renderRecord={renderRecord} renderPull={renderPull}
           recordLinks={recordLinks} compact={layout.compact} theme={theme} {...actions} />}
-        {visibleProjects.map((p) => <Project historyLinks={historyLinks} openRemote={onOpenHostSession} projectId={p.id} followups={followups.filter(item=>item.entry.projectId===p.id)} now={now} records={deciding.filter(r => r.projectId === p.id)} waiting={records.filter(r => r.projectId === p.id && unlisted(r))} renderWaiting={renderWaitingMerge} renderRecord={renderRecord} decisions={byProject.get(p.id) ?? 0} sessionHostLabel={hostLabel} renderPull={renderPull} recordLinks={recordLinks} requests={kanbanPrs.filter(pr => pr.projectIds.includes(p.id))} key={p.id} title={p.title} cards={p.cards} compact={layout.compact} theme={theme} {...actions} />)}
+        {visibleProjects.map((p) => <Project historyLinks={historyLinks} openRemote={onOpenHostSession} projectId={p.id} followups={followups.filter(item=>item.entry.projectId===p.id)} now={now} records={deciding.filter(r => r.projectId === p.id)} waiting={records.filter(r => r.projectId === p.id && unlisted(r))} renderWaiting={renderWaitingMerge} renderRecord={renderRecord} decisions={byProject.get(p.id) ?? 0} sessionHostLabel={hostLabel} renderPull={renderPull} recordLinks={recordLinks} requests={kanbanPrs.filter(pr => pr.projectIds.includes(p.id))} key={p.id} title={p.title} cards={p.cards} compact={layout.compact} theme={theme} taskForSession={taskForSession} onCreateTaskFromSession={canWriteTasks ? createTaskFromSession : undefined} onEditTask={canWriteTasks ? task => setTaskModal({ mode: "edit", key: task.key }) : undefined} {...actions} />)}
         <RemoteRunning groups={visiblePeers} projects={activeProjects} open={onOpenHostSession} theme={theme} />
       </SessionProgress>}
     </ScrollView>
+    {taskModal && onSaveTask && snapshot && (taskModal.mode === "create" || editingTask) && (
+      <TaskEditor
+        key={taskModal.mode === "edit" ? taskModal.key : "new-task"}
+        task={editingTask}
+        draft={taskModal.mode === "create" ? taskModal.draft : undefined}
+        allTasks={savedTasks}
+        projects={activeProjects.map(p => ({ id: p.id, title: p.title }))}
+        sessions={snapshot.sessions}
+        openPulls={pullRequests?.items ?? []}
+        hostLabel={hostLabel}
+        theme={theme}
+        onClose={() => setTaskModal(null)}
+        onSave={onSaveTask}
+      />
+    )}
     </View>
     </KnownPullRepositories.Provider>
   );

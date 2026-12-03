@@ -3,6 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import { confirmPullRequestMerge, previewPullRequestMerge, readPullLifecycle, setProjectRepository, type MergeMethod, type MergePreview, type MergeReason, type MergeResult, type PullRequestView } from "../shared/prs";
+import type { TaskRecord } from "../shared/tasks";
 import { Button, SessionChip, type Theme } from "./controls";
 import { GitHubPullLink } from "./github-pull-link";
 import { mergeNotificationLabel } from "./merge-notification";
@@ -153,12 +154,15 @@ export function WaitingMergeRow({repo, number, title, why, theme}: {repo:string;
 // Who takes a merge card's change request. null: no work session or coordinator can.
 export type ChangeRequestTarget = { id: string; coordinator: boolean; title?: string } | null;
 
-export function PullRequestCard({ pr, projectId, theme, decision = false, showDivider = true, securityGate = false, openCoordinator, workSessions, remoteSession, onResult, changeRecipient, onChangeRequested, onRefresh, priorityLabel, hold, remoteElsewhere = false }: {
+export function PullRequestCard({ pr, projectId, theme, decision = false, showDivider = true, securityGate = false, openCoordinator, workSessions, remoteSession, onResult, changeRecipient, onChangeRequested, onRefresh, priorityLabel, hold, remoteElsewhere = false, linkedTask, onCreateTask, onEditTask }: {
   pr: PullRequest; projectId: string; theme: Theme; workSessions: WorkSessionLink[]; remoteSession?: RemotePullSession; hold?: MergeHold; remoteElsewhere?: boolean; decision?: boolean; showDivider?: boolean; securityGate?: boolean; openCoordinator?: () => void; onResult: (notice: MergeNotice) => void; priorityLabel?: string;
   // The merge card's one input: a change request sent instead of merging. Left out, the card has no input.
   changeRecipient?: ChangeRequestTarget;
   onChangeRequested?: (sent: { recipientId: string; text: string; headSha: string; requestKey: string }) => void;
   onRefresh?: () => void;
+  linkedTask?: TaskRecord;
+  onCreateTask?: () => void;
+  onEditTask?: (task: TaskRecord) => void;
 }) {
   const { t } = useBoardLanguage();
   const c = theme.colors;
@@ -335,6 +339,22 @@ export function PullRequestCard({ pr, projectId, theme, decision = false, showDi
       {sessionNote === "checking" && <Text style={{color:c.foregroundMuted,fontSize:12}}>{t("작업 세션 확인 중…", "Checking work session…")}</Text>}
       {sessionNote === "unverified" && <Text style={{color:c.foregroundMuted,fontSize:12}}>{t("작업 세션 미확인", "No verified work session")}</Text>}
       {decision && openCoordinator && <SessionChip theme={theme} label={t("코디네이터 세션", "Coordinator session")} accessibilityLabel={named(t("코디네이터 세션 열기", "Open coordinator session")).accessibilityLabel} onPress={openCoordinator} />}
+      {linkedTask && onEditTask && (
+        <Button
+          theme={theme}
+          label={`${linkedTask.key} · ${t("작업", "Task")}`}
+          accessibilityLabel={named(t(`작업 편집 · ${linkedTask.key}`, `Edit task · ${linkedTask.key}`)).accessibilityLabel}
+          onPress={() => onEditTask(linkedTask)}
+        />
+      )}
+      {!linkedTask && onCreateTask && (
+        <Button
+          theme={theme}
+          label={t("task로 만들기", "Create task")}
+          accessibilityLabel={named(t("task로 만들기", "Create task")).accessibilityLabel}
+          onPress={onCreateTask}
+        />
+      )}
     </View>
     <Text selectable style={{color: c.foreground, fontSize: 15, fontWeight: "600"}}>{preview?.title || pr.title}</Text>
     {decision && pr.gate === "judged" && pr.judgment && <Text selectable style={{color: c.foregroundMuted, fontSize: 13}}>

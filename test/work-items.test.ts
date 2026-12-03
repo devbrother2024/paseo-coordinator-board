@@ -6,6 +6,7 @@ import type { SessionRow } from "../shared/contract";
 import type { MergeHold } from "../shared/merge-hold";
 import type { PullRequestItem, PullRequestView } from "../shared/prs";
 import type { ReplyEntry } from "../shared/reply-history";
+import type { TaskRecord } from "../shared/tasks";
 import { trackedDecisionSchema } from "../shared/tracked-decisions";
 
 const NOW = Date.parse("2026-12-03T06:00:00Z");
@@ -661,5 +662,220 @@ describe("buildWorkItems", () => {
     }));
     expect(onBranch.items[0]!.status).toBe("in-progress");
     expect(onBranch.items[0]!.decisionCount).toBe(0);
+  });
+
+  test("merges saved tasks with discovered PRs and sessions without duplication and preserves parent rollups", () => {
+    const prOpen = makePr({
+      number: 101,
+      title: "Ship task persistence",
+      headBranch: "feat/tasks",
+      lane: "review",
+      reason: "ready",
+      gate: "judged",
+    });
+    const prUncovered = makePr({
+      number: 102,
+      title: "Unlinked open PR",
+      headBranch: "feat/unlinked",
+      lane: "progress",
+      reason: "checks-pending",
+    });
+    const branchSession = makeSession({
+      id: "worker-pr-101",
+      title: "PR 101 worker",
+      status: "idle",
+      lane: "idle",
+      workspacePull: { kind: "branch", repo: "owner/alpha", branch: "feat/tasks" },
+      assignment: { hostId: "host-a", label: "Main host", reason: "local" },
+    });
+    const standaloneSession = makeSession({
+      id: "worker-linked-only",
+      title: "Standalone linked worker",
+      status: "running",
+      lane: "running",
+      assignment: { hostId: "host-a", label: "Main host", reason: "local" },
+    });
+
+    const tasks: TaskRecord[] = [
+      {
+        key: "T-1",
+        title: "Task tracker epic",
+        description: "",
+        externalNote: "Tracking PR-2 work",
+        internalNote: "",
+        status: "queued",
+        statusBy: "rule",
+        statusRule: "rollup",
+        projectId: "proj-alpha",
+        parent: null,
+        tags: [],
+        links: { sessions: [], pulls: [], documents: [], urls: [], decisions: [] },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:00:00Z",
+        updatedAt: "2026-12-03T01:00:00Z",
+      },
+      {
+        key: "T-2",
+        title: "Storage child task",
+        description: "",
+        externalNote: "Ready for review",
+        internalNote: "",
+        status: "for-review",
+        statusBy: "person",
+        projectId: "proj-alpha",
+        parent: "T-1",
+        tags: [],
+        links: {
+          sessions: [],
+          pulls: [{ repo: "owner/alpha", number: 101, by: "person" }],
+          documents: [],
+          urls: [],
+          decisions: [],
+        },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:10:00Z",
+        updatedAt: "2026-12-03T01:10:00Z",
+      },
+      {
+        key: "T-3",
+        title: "Done sibling task",
+        description: "",
+        externalNote: "",
+        internalNote: "",
+        status: "done",
+        statusBy: "person",
+        projectId: "proj-alpha",
+        parent: "T-1",
+        tags: [],
+        links: { sessions: [], pulls: [], documents: [], urls: [], decisions: [] },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:05:00Z",
+        updatedAt: "2026-12-03T01:05:00Z",
+      },
+      {
+        key: "T-4",
+        title: "Linked session task",
+        description: "",
+        externalNote: "",
+        internalNote: "",
+        status: "in-progress",
+        statusBy: "person",
+        projectId: "proj-alpha",
+        parent: null,
+        tags: [],
+        links: {
+          sessions: [
+            { sessionId: "worker-linked-only", role: "worker", by: "person" },
+            { sessionId: "archived-session", role: "worker", by: "person" },
+          ],
+          pulls: [],
+          documents: [],
+          urls: [],
+          decisions: [],
+        },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:20:00Z",
+        updatedAt: "2026-12-03T01:20:00Z",
+      },
+    ];
+
+    const result = buildWorkItems(baseInput({
+      pullRequests: prView([prOpen, prUncovered]),
+      sessions: [branchSession, standaloneSession],
+      tasks,
+    }));
+
+    // Top-level items: T-1 (parent), T-4 (session task), and uncovered PR #102.
+    // PR #101 is covered by child T-2 and worker-linked-only is covered by T-4 -> no duplicates!
+    expect(result.totalCount).toBe(3);
+    expect(result.items.map(i => i.key).sort()).toEqual([
+      "pr:owner/alpha#102",
+      "task:T-1",
+      "task:T-4",
+    ]);
+
+    const epic = result.items.find(i => i.key === "task:T-1")!;
+    expect(epic.status).toBe("for-review");
+    expect(epic.rollup).toEqual({ status: "for-review", done: 1, total: 2 });
+    expect(epic.children?.map(c => c.taskKey)).toEqual(["T-2", "T-3"]);
+
+    const childWithPr = epic.children!.find(c => c.taskKey === "T-2")!;
+    expect(childWithPr.decisionCount).toBe(1);
+    expect(childWithPr.sessions.map(s => s.id)).toEqual(["worker-pr-101"]);
+
+    const sessionTask = result.items.find(i => i.key === "task:T-4")!;
+    const archivedChip = sessionTask.sessions.find(s => s.id === "archived-session")!;
+    expect(archivedChip.unavailable).toBe(true);
+    expect(archivedChip.state).toBe("unknown");
+  });
+
+  test("keeps parent task visible under project filter when a child matches", () => {
+    const tasks: TaskRecord[] = [
+      {
+        key: "T-1",
+        title: "Host-wide epic",
+        description: "",
+        externalNote: "",
+        internalNote: "",
+        status: "queued",
+        statusBy: "rule",
+        statusRule: "rollup",
+        projectId: null,
+        parent: null,
+        tags: [],
+        links: { sessions: [], pulls: [], documents: [], urls: [], decisions: [] },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:00:00Z",
+        updatedAt: "2026-12-03T01:00:00Z",
+      },
+      {
+        key: "T-2",
+        title: "Beta child",
+        description: "",
+        externalNote: "",
+        internalNote: "",
+        status: "in-progress",
+        statusBy: "person",
+        projectId: "proj-beta",
+        parent: "T-1",
+        tags: [],
+        links: { sessions: [], pulls: [], documents: [], urls: [], decisions: [] },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:05:00Z",
+        updatedAt: "2026-12-03T01:05:00Z",
+      },
+      {
+        key: "T-3",
+        title: "Alpha child",
+        description: "",
+        externalNote: "",
+        internalNote: "",
+        status: "done",
+        statusBy: "person",
+        projectId: "proj-alpha",
+        parent: "T-1",
+        tags: [],
+        links: { sessions: [], pulls: [], documents: [], urls: [], decisions: [] },
+        dismissed: [],
+        version: 1,
+        createdAt: "2026-12-03T01:06:00Z",
+        updatedAt: "2026-12-03T01:06:00Z",
+      },
+    ];
+
+    const filtered = buildWorkItems(baseInput({
+      tasks,
+      inFilter: id => id === "proj-beta",
+    }));
+    expect(filtered.items).toHaveLength(1);
+    expect(filtered.items[0]!.taskKey).toBe("T-1");
+    expect(filtered.items[0]!.rollup).toEqual({ status: "in-progress", done: 1, total: 2 });
+    expect(filtered.items[0]!.children?.map(c => c.taskKey)).toEqual(["T-2"]);
   });
 });

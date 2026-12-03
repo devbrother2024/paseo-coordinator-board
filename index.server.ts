@@ -34,6 +34,8 @@ import { sendDecision } from "./shared/decision-actions";
 import { isCurrentMembership, managedSessions, registerSessionLinks, releaseUnmanagedCoordinator } from "./server/session-links";
 import { registerRecommendation } from "./server/recommendation";
 import { NoteStore } from "./server/notes";
+import { TaskStore } from "./server/tasks";
+import { boardTasks, importOpenPullTasks, saveBoardTask } from "./shared/tasks";
 import { askClarification, sourceQuestion } from "./shared/clarifications";
 import { ClarificationSender, clarificationHistory, restoreClarifiedDecision } from "./server/clarifications";
 import { BoardFacts } from "./server/board-facts";
@@ -63,6 +65,10 @@ export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const dataDir = join(home, "plugin-data", "coordinator-board");
   const notes = new NoteStore(join(dataDir, "notes.json"));
+  const tasks = new TaskStore(join(dataDir, "tasks.json"));
+  server.handle(boardTasks, async () => tasks.list());
+  server.handle(saveBoardTask, async (input) => tasks.save(input, "person"));
+  server.handle(importOpenPullTasks, async (input) => tasks.importOpenPulls(input, "person"));
 
   const prefs = new PreferenceStore(join(dataDir, "scope.json"));
   const toolStamps = new CoordinatorToolStamps(prefs);

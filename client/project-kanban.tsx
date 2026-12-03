@@ -5,8 +5,9 @@ import { useBoardLanguage } from "./language";
 import { columnWidth, COLUMN_GAP } from "./lane-width";
 import type { PullRequestItem } from "../shared/prs";
 import { pullColumn } from "../shared/pull-judgments";
+import type { TaskRecord } from "../shared/tasks";
 import type { TrackedDecision } from "../shared/tracked-decisions";
-import { factStatus, laneLabel, noteLabel, sessionDetail, type Card, type Lane } from "./model";
+import { factStatus, laneLabel, noteLabel, sessionDetail, type Card, type Lane, type Session } from "./model";
 import type { ReplyEntry } from "../shared/reply-history";
 import type { HistoryLinks } from "./history-sessions";
 import { KANBAN_ORDER, type FollowupKind } from "./reply-followup";
@@ -19,7 +20,14 @@ import { QuestionContext } from "./question-context";
 import { decisionChoiceNotice } from "./choice-display";
 import { waitedLabel } from "../shared/review-wait";
 type ColumnKind = Lane;
-type Actions = { sessionHostLabel?: string; onOpen?: (id:string) => void; onEdit:(id:string) => void };
+type Actions = {
+  sessionHostLabel?: string;
+  onOpen?: (id: string) => void;
+  onEdit: (id: string) => void;
+  taskForSession?: (session: Session) => TaskRecord | undefined;
+  onCreateTaskFromSession?: (session: Session) => void;
+  onEditTask?: (task: TaskRecord) => void;
+};
 
 function accent(lane: ColumnKind, theme: Theme) {
   const c = theme.colors;
@@ -46,10 +54,11 @@ function CoordinatorPending({ theme }: { theme: Theme }) {
   </View>;
 }
 
-function CardView({ card, theme, onOpen, onEdit, sessionHostLabel }: { card: Card; theme: Theme } & Actions) {
+function CardView({ card, theme, onOpen, onEdit, sessionHostLabel, taskForSession, onCreateTaskFromSession, onEditTask }: { card: Card; theme: Theme } & Actions) {
   const [expanded, setExpanded] = useState(false);
   const { t } = useBoardLanguage();
   const { session, note } = card;
+  const linkedTask = taskForSession?.(session);
   const c = theme.colors;
   const fact = session.boardFact;
   const question = session.decision?.question;
@@ -81,7 +90,17 @@ function CardView({ card, theme, onOpen, onEdit, sessionHostLabel }: { card: Car
           {session.assignment ? " · " + t(...assignmentReasons[session.assignment.reason]) : ""}
         </Text>}
       </Pressable>
-      {onOpen && <SessionChip theme={theme} label={t("세션", "Session")} accessibilityLabel={t(`세션 열기 · ${session.title}`, `Open session · ${session.title}`)} onPress={() => onOpen(session.id)} />}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+        {onOpen && <SessionChip theme={theme} label={t("세션", "Session")} accessibilityLabel={t(`세션 열기 · ${session.title}`, `Open session · ${session.title}`)} onPress={() => onOpen(session.id)} />}
+        {linkedTask && onEditTask && (
+          <Button
+            theme={theme}
+            label={`${linkedTask.key} · ${t("작업", "Task")}`}
+            accessibilityLabel={t(`작업 편집 · ${linkedTask.key} ${linkedTask.title}`, `Edit task · ${linkedTask.key} ${linkedTask.title}`)}
+            onPress={() => onEditTask(linkedTask)}
+          />
+        )}
+      </View>
       {card.lane === "review" && session.needsCoordinator && <CoordinatorPending theme={theme} />}
       {fact && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {fact.current ? "" : t("이전 · ", "Previous · ")}{factStatus(fact, t)}
@@ -108,6 +127,14 @@ function CardView({ card, theme, onOpen, onEdit, sessionHostLabel }: { card: Car
         </View>}
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
           <Button theme={theme} label={noteTitle ? t("기록 편집", "Edit note") : t("기록 추가", "Add note")} accessibilityLabel={t(`기록 편집 · ${session.title}`, `Edit note · ${session.title}`)} onPress={() => onEdit(session.id)} />
+          {!linkedTask && onCreateTaskFromSession && (
+            <Button
+              theme={theme}
+              label={t("task로 만들기", "Create task")}
+              accessibilityLabel={t(`task로 만들기 · ${session.title}`, `Create task from ${session.title}`)}
+              onPress={() => onCreateTaskFromSession(session)}
+            />
+          )}
         </View>
       </>}
     </View>
