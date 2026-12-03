@@ -5,12 +5,12 @@ import { placeMergeCards } from "../shared/merge-card-place";
 import type { ProjectFolders } from "../shared/project-folders";
 import type { PullRequestItem, PullRequestView } from "../shared/prs";
 import type { ReplyEntry } from "../shared/reply-history";
-import { pullKey, type TrackedDecision, type TrackedDecisionView } from "../shared/tracked-decisions";
+import { pullKey, trackedCoverage, type TrackedDecision, type TrackedDecisionView } from "../shared/tracked-decisions";
 import { combineWorkStatus, pullWorkStatus, sessionWorkStatus, settledPullWorkStatus, WORK_STATUS_LIST_ORDER, type BilingualText, type SessionStatusInput, type WorkStatus } from "../shared/work-status";
 import { matchesWorkspace } from "../shared/workspace-pull";
 import { judgedOwnerSession, ledgerPullSession } from "./pull-work-session";
 import type { RemoteGroup } from "./remote-running";
-import type { WorkSessionHost } from "./tracked-session-targets";
+import type { RemoteWorkSession, WorkSessionHost } from "./tracked-session-targets";
 
 export const WORK_DONE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -19,6 +19,8 @@ export type WorkSessionChip = {
   id: string;
   serverId?: string;
   remote: boolean;
+  // Unverified remote candidate hosts; must resolve via findRemoteWorkSessionState before navigating.
+  remoteTarget?: RemoteWorkSession;
   title: string;
   hostLabel?: string;
   provider?: string | null;
@@ -26,6 +28,21 @@ export type WorkSessionChip = {
   running: boolean;
   state: "running" | "human" | "idle" | "closed" | "error" | "other";
 };
+
+export function resolveWorkSessionChip(
+  chip: WorkSessionChip,
+  match: { host: WorkSessionHost; running: boolean },
+): WorkSessionChip {
+  const { remoteTarget: _target, ...rest } = chip;
+  return {
+    ...rest,
+    key: JSON.stringify([match.host.serverId, chip.id]),
+    serverId: match.host.serverId,
+    hostLabel: match.host.label,
+    running: match.running,
+    state: match.running ? "running" : "idle",
+  };
+}
 
 export type WorkItem = {
   key: string;
@@ -129,7 +146,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
   const assignedRemoteKeys = new Set(sessions.filter(s => s.serverId).map(s => JSON.stringify([s.serverId, s.id])));
   const records = trackedDecisions?.items ?? [];
   const decidingRecords = placeMergeCards(records, pullRequests, holds).deciding;
-  const coveredLocalSessionIds = new Set<string>();
+  const coveredSessionKeys = new Set<string>();
   const openPullKeys = new Set<string>();
   const all: WorkItem[] = [];
 
@@ -141,7 +158,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
     const chips: WorkSessionChip[] = [];
     const chipKeys = new Set<string>();
     const linkedSessionIds = new Set<string>();
-    const linkedInputs: SessionStatusInput[] = [];
+    const linkedSessions: { id: string; input: SessionStatusInput }[] = [];
     const activityDates: (string | undefined)[] = [pr.updatedAt];
     let runningOnBranch = false;
 
@@ -151,8 +168,8 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
       chipKeys.add(chip.key);
       chips.push(chip);
       linkedSessionIds.add(s.id);
-      coveredLocalSessionIds.add(s.id);
-      linkedInputs.push(sessionStatusInput(s, notes));
+      coveredSessionKeys.add(chip.key);
+      linkedSessions.push({ id: s.id, input: sessionStatusInput(s, notes) });
       activityDates.push(s.activityAt);
       if (onBranch && chip.running) runningOnBranch = true;
     };
@@ -184,8 +201,11 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
       }
     }
 
-    if (pr.judgment?.ownerSessionId && !pr.judgment.ownerSessionHost) {
-      const owner = sessions.find(s => s.id === pr.judgment?.ownerSessionId);
+    if (pr.judgment?.ownerSessionId) {
+      const ownerHost = pr.judgment.ownerSessionHost;
+      const owner = sessions.find(s =>
+        s.id === pr.judgment?.ownerSessionId && (!ownerHost ? !s.serverId : s.serverId === ownerHost),
+      ) ?? (!ownerHost ? sessions.find(s => s.id === pr.judgment?.ownerSessionId) : undefined);
       if (owner) {
         const sameBranch = !owner.workspacePull || matchesWorkspace(pr, owner.workspacePull);
         addLocal(owner, sameBranch);
@@ -206,22 +226,52 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
       fromLedger?.kind === "remote" ? fromLedger : undefined,
     ];
     for (const remoteOwner of remoteCandidates) {
-      if (!remoteOwner || !remoteOwner.hosts.length) continue;
-      const targetHost = remoteOwner.hosts[0];
-      const remoteKey = JSON.stringify([targetHost.serverId, remoteOwner.id]);
-      if (chipKeys.has(remoteKey)) continue;
-      chipKeys.add(remoteKey);
-      const peerRow = peers.find(g => g.host.serverId === targetHost.serverId)?.rows.find(r => r.sessionId === remoteOwner.id);
-      chips.push({
-        key: remoteKey,
-        id: remoteOwner.id,
-        serverId: targetHost.serverId,
-        remote: true,
-        title: peerRow?.title || remoteOwner.id.slice(0, 8),
-        hostLabel: targetHost.label,
-        running: !!peerRow,
-        state: peerRow ? "running" : "other",
+      if (!remoteOwner || !remoteOwner.hosts.length || linkedSessionIds.has(remoteOwner.id)) continue;
+      // Remote assigned sessions are also present in snapshot.sessions; attach that snapshot row directly
+      // so it keeps full session state and is excluded from standalone session work items.
+      const snapshotMatch = sessions.find(s =>
+        s.id === remoteOwner.id && !!s.serverId && remoteOwner.hosts.some(h => h.serverId === s.serverId),
+      );
+      if (snapshotMatch) {
+        const sameBranch = !snapshotMatch.workspacePull || matchesWorkspace(pr, snapshotMatch.workspacePull);
+        addLocal(snapshotMatch, sameBranch);
+        continue;
+      }
+      // Only navigate directly when the session is uniquely confirmed running in peers.
+      // Otherwise keep remoteTarget unresolved so the UI verifies the host via findRemoteWorkSessionState.
+      const peerMatches = remoteOwner.hosts.flatMap(host => {
+        const row = peers.find(g => g.host.serverId === host.serverId)?.rows.find(r => r.sessionId === remoteOwner.id);
+        return row ? [{ host, row }] : [];
       });
+      if (peerMatches.length === 1) {
+        const { host: targetHost, row: peerRow } = peerMatches[0]!;
+        const remoteKey = JSON.stringify([targetHost.serverId, remoteOwner.id]);
+        if (chipKeys.has(remoteKey)) continue;
+        chipKeys.add(remoteKey);
+        chips.push({
+          key: remoteKey,
+          id: remoteOwner.id,
+          serverId: targetHost.serverId,
+          remote: true,
+          title: peerRow.title || remoteOwner.id.slice(0, 8),
+          hostLabel: targetHost.label,
+          running: true,
+          state: "running",
+        });
+      } else {
+        const candidateKey = JSON.stringify(["remote-candidate", remoteOwner.id, remoteOwner.hosts.map(h => h.serverId)]);
+        if (chipKeys.has(candidateKey)) continue;
+        chipKeys.add(candidateKey);
+        chips.push({
+          key: candidateKey,
+          id: remoteOwner.id,
+          remote: true,
+          remoteTarget: remoteOwner,
+          title: remoteOwner.id.slice(0, 8),
+          running: false,
+          state: "other",
+        });
+      }
       linkedSessionIds.add(remoteOwner.id);
     }
 
@@ -231,16 +281,14 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
       return decisionMatchesPull(item, pr) || (!!item.sessionId && linkedSessionIds.has(item.sessionId)) || (!!item.matchedSessionId && linkedSessionIds.has(item.matchedSessionId));
     });
     const hasNonMergeDecision = matchedDeciding.some(item => item.kind !== "merge");
-    const signal = combineWorkStatus(pullSignal, linkedInputs, { hasDecisionCard: hasNonMergeDecision });
+    const signal = combineWorkStatus(pullSignal, linkedSessions.map(entry => entry.input), { hasDecisionCard: hasNonMergeDecision });
 
-    let decisions = pullSignal.status === "for-review" && pr.lane === "review" ? 1 : 0;
-    if (matchedDeciding.length) {
-      // Avoid double counting a ledger merge card that already covers this ready PR.
-      const coversPr = matchedDeciding.some(item => item.matchedPull?.repo === pr.repo && item.matchedPull.number === pr.number);
-      decisions = matchedDeciding.length + (decisions && !coversPr ? 1 : 0);
-    } else if (linkedInputs.some(s => s.lane === "human" || s.nativePending)) {
-      decisions = Math.max(decisions, linkedInputs.filter(s => s.lane === "human" || s.nativePending).length);
-    }
+    const covered = trackedCoverage(matchedDeciding);
+    const prDecision = pullSignal.status === "for-review" && pr.lane === "review" && !covered.pullKeys.has(pKey) ? 1 : 0;
+    const sessionDecisions = linkedSessions.filter(entry =>
+      (entry.input.lane === "human" || entry.input.nativePending) && !covered.sessionIds.has(entry.id),
+    ).length;
+    const decisions = matchedDeciding.length + prDecision + sessionDecisions;
 
     all.push({
       key: "pr:" + pKey,
@@ -259,14 +307,17 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
   }
 
   for (const s of sessions) {
-    if (!s.assignment || s.id === coordinator || coveredLocalSessionIds.has(s.id)) continue;
+    const sessionKey = JSON.stringify([s.serverId ?? hostId ?? "", s.id]);
+    if (!s.assignment || s.id === coordinator || coveredSessionKeys.has(sessionKey)) continue;
     const statusInput = sessionStatusInput(s, notes);
     const matchedDecisions = decidingRecords.filter(item => item.matchedSessionId === s.id || item.sessionId === s.id);
     const baseSignal = sessionWorkStatus(statusInput);
     const signal = matchedDecisions.length && baseSignal.status !== "for-review"
       ? { status: "for-review" as const, reason: ["결정 카드 대기", "Waiting on decision card"] as const }
       : baseSignal;
-    const decisions = matchedDecisions.length || (statusInput.lane === "human" || statusInput.nativePending ? 1 : 0);
+    const covered = trackedCoverage(matchedDecisions);
+    const sessionDecision = (statusInput.lane === "human" || statusInput.nativePending) && !covered.sessionIds.has(s.id) ? 1 : 0;
+    const decisions = matchedDecisions.length + sessionDecision;
     const pull = s.workspacePull?.kind === "pr" ? { repo: s.workspacePull.repo, number: s.workspacePull.number } : undefined;
     all.push({
       key: "session:" + JSON.stringify([s.serverId ?? hostId ?? "", s.id]),

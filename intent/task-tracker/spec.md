@@ -64,8 +64,8 @@ Intent: [intent.md](intent.md)
 
 1. **열린 PR 작업(`kind: "pull"`)**:
    - `pullKey(pr.repo, pr.number)` 기준으로 중복을 제거한다(여러 관리 프로젝트가 같은 저장소를 공유해도 1건).
-   - 연결 세션 수집: 같은 워크스페이스 PR 브랜치의 로컬 세션, 원격 실행 `peers`, 코디네이터가 지정한 `judgment.ownerSessionId`(로컬·원격), 원장 병합 카드가 가리키는 세션(`ledgerPullSession`).
-   - 활성 결정 카드(`placeMergeCards(records, pullRequests, holds).deciding`) 중 이 PR 또는 연결 세션에 해당하는 카드를 찾아 `hasNonMergeDecision`과 `decisionCount`를 계산한다. 이미 준비된 PR을 덮는 원장 병합 카드는 중복으로 세지 않는다.
+   - 연결 세션 수집: 같은 워크스페이스 PR 브랜치의 로컬 세션, 원격 실행 `peers`, 코디네이터가 지정한 `judgment.ownerSessionId`(로컬·원격), 원장 병합 카드가 가리키는 세션(`ledgerPullSession`). 실행 중인 `peers`에서 단일 호스트로 확정되지 않은 원격 세션 후보는 임의로 첫 호스트를 고르지 않고 `remoteTarget`으로 남겨, 화면에서 `findRemoteWorkSessionState`로 호스트를 확정한 뒤에만 열 수 있게 한다(확정 전·미확인·중복 후보는 비활성 텍스트로 표시).
+   - 활성 결정 카드(`placeMergeCards(records, pullRequests, holds).deciding`) 중 이 PR 또는 연결 세션에 해당하는 카드를 찾아 `hasNonMergeDecision`과 `decisionCount`를 계산한다. `trackedCoverage`를 써서 원장 카드의 `matchedPull`·`matchedSessionId`로 실제 덮인 항목만 중복에서 빼고, 덮이지 않은 PR 결정과 연결 세션 결정(권한 대기·사람 응답 대기)은 각각 따로 더한다.
 2. **PR이 없는 배정 작업 세션(`kind: "session"`)**:
    - `sessions` 중 코디네이터가 아니고, 이미 열린 PR 작업에 묶이지 않았으며, `assignment`가 있는 세션을 작업 항목으로 올린다.
    - `gh` 조회 실패 등으로 열린 PR 목록에 없더라도 `session.workspacePull`이 있으면 PR 링크를 유지한다.

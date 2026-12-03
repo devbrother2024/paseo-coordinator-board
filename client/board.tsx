@@ -562,7 +562,8 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
         <ReplyHistory links={historyLinks} openRemote={onOpenHostSession} entries={filteredHistory} theme={theme} open={actions.onOpen} expanded={showHistory} onToggle={()=>setHistoryOpen(!showHistory)} />
       </View>}
       {!settings && configured && snapshot && <WorkList items={workSummary.items} totalCount={workSummary.totalCount}
-        filtered={filters.size > 0} theme={theme} onOpen={actions.onOpen} onOpenHostSession={onOpenHostSession} />}
+        filtered={filters.size > 0} theme={theme} onOpen={actions.onOpen} onOpenHostSession={onOpenHostSession}
+        remoteSessionStates={workSessionStates} />}
       {!settings && snapshot && !configured && !snapshot.projects.length && <Text style={{ color: c.foregroundMuted }}>{t("표시할 세션이 없습니다. 워크스페이스에서 세션을 시작하면 여기에 나타납니다.", "Start a session in a workspace to see it here.")}</Text>}
       {!settings && configured && snapshot && <SessionProgress theme={theme} cards={visibleProjects.flatMap(project => project.cards)}
         peers={visiblePeers} peersLoading={peersLoading} hostLabel={hostLabel} projectName={projectName} open={actions.onOpen} openRemote={onOpenHostSession}>

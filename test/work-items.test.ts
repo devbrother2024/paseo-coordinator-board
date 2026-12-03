@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { WORK_DONE_WINDOW_MS, buildWorkItems, groupWorkItems, type WorkItemsInput } from "../client/work-items";
+import { WORK_DONE_WINDOW_MS, buildWorkItems, groupWorkItems, resolveWorkSessionChip, type WorkItemsInput } from "../client/work-items";
+import { findRemoteWorkSessionState } from "../client/tracked-session-targets";
 import type { RemoteGroup } from "../client/remote-running";
 import type { SessionRow } from "../shared/contract";
 import type { MergeHold } from "../shared/merge-hold";
@@ -338,5 +339,228 @@ describe("buildWorkItems", () => {
     // Within in-progress, blocked items come before unblocked items even when older.
     const inProgress = groups.find(g => g.status === "in-progress")!.items;
     expect(inProgress.map(i => i.pull?.number)).toEqual([50, 51]);
+  });
+
+  test("adds independent pending session decisions to PR decision count and excludes only matchedSessionId coverage", () => {
+    const readyPr = makePr({ number: 60, title: "Merge ready PR", headBranch: "feat/auth" });
+    const permissionSession = makeSession({
+      id: "worker-perm",
+      title: "Auth worker",
+      lane: "human",
+      nativePending: true,
+      workspacePull: { kind: "pr", repo: "owner/alpha", number: 60 },
+    });
+
+    // 1. Merge-ready PR + 1 linked session awaiting permission (no ledger cards) => 2 independent decisions.
+    const withoutLedger = buildWorkItems(baseInput({
+      pullRequests: prView([readyPr]),
+      sessions: [permissionSession],
+    }));
+    expect(withoutLedger.items[0]!.status).toBe("for-review");
+    expect(withoutLedger.items[0]!.decisionCount).toBe(2);
+
+    // 2. Merge ledger card covers PR (matchedPull), NOT the session (matchedSessionId: null) => 2 decisions.
+    const mergeCard = makeLedger({
+      id: "merge-60",
+      key: "ledger-merge-60",
+      kind: "merge",
+      mergeTarget: { repo: "owner/alpha", number: 60 },
+      matchedPull: { repo: "owner/alpha", number: 60 },
+      matchedSessionId: null,
+    });
+    const withMergeLedger = buildWorkItems(baseInput({
+      pullRequests: prView([readyPr]),
+      sessions: [permissionSession],
+      trackedDecisions: { items: [mergeCard], diagnostics: [] },
+    }));
+    expect(withMergeLedger.items[0]!.decisionCount).toBe(2);
+
+    // 3. Ledger card explicitly covering the session via matchedSessionId avoids double-counting it => 2 (PR + ledger).
+    const sessionCoveringCard = makeLedger({
+      id: "ask-60",
+      key: "ledger-ask-60",
+      kind: "answer",
+      sessionId: "worker-perm",
+      matchedSessionId: "worker-perm",
+      pullTarget: { repo: "owner/alpha", number: 60 },
+    });
+    const withCoveredSession = buildWorkItems(baseInput({
+      pullRequests: prView([readyPr]),
+      sessions: [permissionSession],
+      trackedDecisions: { items: [sessionCoveringCard], diagnostics: [] },
+    }));
+    expect(withCoveredSession.items[0]!.decisionCount).toBe(2);
+
+    // 4. Standalone assigned session with nativePending + ledger card matching only sessionId vs matchedSessionId.
+    const standalone = makeSession({
+      id: "worker-solo",
+      title: "Solo worker",
+      lane: "human",
+      nativePending: true,
+      assignment: { hostId: "local", label: "Board host", assignedAt: "2026-12-03T04:00:00Z" } as SessionRow["assignment"],
+    });
+    const uncoveredSoloCard = makeLedger({
+      id: "solo-uncovered",
+      key: "ledger-solo-uncovered",
+      sessionId: "worker-solo",
+      matchedSessionId: null,
+    });
+    const coveredSoloCard = makeLedger({
+      id: "solo-covered",
+      key: "ledger-solo-covered",
+      sessionId: "worker-solo",
+      matchedSessionId: "worker-solo",
+    });
+    expect(buildWorkItems(baseInput({
+      sessions: [standalone],
+      trackedDecisions: { items: [uncoveredSoloCard], diagnostics: [] },
+    })).items[0]!.decisionCount).toBe(2);
+    expect(buildWorkItems(baseInput({
+      sessions: [standalone],
+      trackedDecisions: { items: [coveredSoloCard], diagnostics: [] },
+    })).items[0]!.decisionCount).toBe(1);
+  });
+
+  test("keeps unverified multi-host remote ledger sessions unresolved instead of picking hosts[0] until lookup confirms", async () => {
+    const pr = makePr({ number: 70, title: "Remote ledger PR" });
+    const ledgerNoHost = makeLedger({
+      id: "merge-70",
+      key: "ledger-merge-70",
+      kind: "merge",
+      mergeTarget: { repo: "owner/alpha", number: 70 },
+      matchedPull: { repo: "owner/alpha", number: 70 },
+      sessionId: "worker-on-second-host",
+    });
+    const peerHosts = [
+      { serverId: "peer-a", label: "West host", registeredLabel: "West host" },
+      { serverId: "peer-b", label: "East host", registeredLabel: "East host" },
+    ];
+
+    const result = buildWorkItems(baseInput({
+      pullRequests: prView([pr]),
+      trackedDecisions: { items: [ledgerNoHost], diagnostics: [] },
+      peerHosts,
+    }));
+
+    const chip = result.items[0]!.sessions[0]!;
+    expect(chip.id).toBe("worker-on-second-host");
+    // Must NOT point at peer-a (hosts[0]) before lookup confirms the host.
+    expect(chip.serverId).toBeUndefined();
+    expect(chip.remote).toBe(true);
+    expect(chip.remoteTarget?.hosts.map(h => h.serverId)).toEqual(["peer-a", "peer-b"]);
+
+    // Lookup finds the idle session on the second host (peer-b) and resolves the chip cleanly.
+    const match = await findRemoteWorkSessionState(chip.remoteTarget!, async (host, id) =>
+      host === "peer-b" && id === "worker-on-second-host" ? { running: false } : null,
+    );
+    expect(match).toEqual({ host: peerHosts[1]!, running: false });
+    const resolved = resolveWorkSessionChip(chip, match!);
+    expect(resolved.serverId).toBe("peer-b");
+    expect(resolved.hostLabel).toBe("East host");
+    expect(resolved.remoteTarget).toBeUndefined();
+    expect(resolved.state).toBe("idle");
+
+    // Ambiguous (found on both hosts) or missing returns undefined so navigation stays disabled.
+    const ambiguous = await findRemoteWorkSessionState(chip.remoteTarget!, async () => ({ running: false }));
+    expect(ambiguous).toBeUndefined();
+    const missing = await findRemoteWorkSessionState(chip.remoteTarget!, async () => null);
+    expect(missing).toBeUndefined();
+
+    // When uniquely running in peers on the second host, buildWorkItems links directly to peer-b.
+    const runningOnSecond = buildWorkItems(baseInput({
+      pullRequests: prView([pr]),
+      trackedDecisions: { items: [ledgerNoHost], diagnostics: [] },
+      peerHosts,
+      peers: [{
+        host: { serverId: "peer-b", label: "East host" },
+        rows: [{
+          sessionId: "worker-on-second-host",
+          projectId: "proj-alpha",
+          title: "Second host runner",
+        } as RemoteGroup["rows"][number]],
+      }],
+    }));
+    const directChip = runningOnSecond.items[0]!.sessions[0]!;
+    expect(directChip.serverId).toBe("peer-b");
+    expect(directChip.hostLabel).toBe("East host");
+    expect(directChip.remoteTarget).toBeUndefined();
+    expect(directChip.running).toBe(true);
+  });
+
+  test("does not duplicate remote assigned snapshot sessions already linked as PR owner or ledger session", () => {
+    const prOwned = makePr({
+      number: 80,
+      title: "PR owned by remote snapshot session",
+      headBranch: "feat/remote-owner",
+      judgment: {
+        verdict: "ready",
+        reason: "Looks good",
+        at: "2026-12-03T05:10:00Z",
+        ownerSessionId: "remote-assigned-owner",
+        ownerSessionHost: "peer-a",
+      },
+    });
+    const prLedger = makePr({
+      number: 81,
+      title: "PR linked via remote ledger session",
+      headBranch: "feat/remote-ledger",
+    });
+    const remoteOwnerSession = makeSession({
+      id: "remote-assigned-owner",
+      serverId: "peer-a",
+      title: "Remote owner worker",
+      lane: "review",
+      assignment: { hostId: "peer-a", label: "West host", assignedAt: "2026-12-03T04:00:00Z" } as SessionRow["assignment"],
+    });
+    const remoteLedgerSession = makeSession({
+      id: "remote-assigned-ledger",
+      serverId: "peer-b",
+      title: "Remote ledger worker",
+      lane: "review",
+      assignment: { hostId: "peer-b", label: "East host", assignedAt: "2026-12-03T04:10:00Z" } as SessionRow["assignment"],
+    });
+    const unrelatedRemoteSession = makeSession({
+      id: "remote-assigned-solo",
+      serverId: "peer-a",
+      title: "Standalone remote worker",
+      lane: "running",
+      assignment: { hostId: "peer-a", label: "West host", assignedAt: "2026-12-03T04:20:00Z" } as SessionRow["assignment"],
+    });
+    const ledgerCard = makeLedger({
+      id: "merge-81",
+      key: "ledger-merge-81",
+      kind: "merge",
+      mergeTarget: { repo: "owner/alpha", number: 81 },
+      matchedPull: { repo: "owner/alpha", number: 81 },
+      sessionId: "remote-assigned-ledger",
+      sessionHost: "peer-b",
+    });
+    const peerHosts = [
+      { serverId: "peer-a", label: "West host", registeredLabel: "West host" },
+      { serverId: "peer-b", label: "East host", registeredLabel: "East host" },
+    ];
+
+    const result = buildWorkItems(baseInput({
+      pullRequests: prView([prOwned, prLedger]),
+      sessions: [remoteOwnerSession, remoteLedgerSession, unrelatedRemoteSession],
+      trackedDecisions: { items: [ledgerCard], diagnostics: [] },
+      peerHosts,
+    }));
+
+    // Only 3 items total: PR #80, PR #81, and the unrelated standalone remote worker (zero duplicates).
+    expect(result.totalCount).toBe(3);
+    expect(result.items.map(i => i.key).sort()).toEqual([
+      "pr:owner/alpha#80",
+      "pr:owner/alpha#81",
+      "session:[\"peer-a\",\"remote-assigned-solo\"]",
+    ]);
+
+    const ownedItem = result.items.find(i => i.pull?.number === 80)!;
+    expect(ownedItem.sessions.map(s => s.id)).toEqual(["remote-assigned-owner"]);
+    expect(ownedItem.sessions[0]!.title).toBe("Remote owner worker");
+
+    const ledgerItem = result.items.find(i => i.pull?.number === 81)!;
+    expect(ledgerItem.sessions.map(s => s.id)).toEqual(["remote-assigned-ledger"]);
+    expect(ledgerItem.sessions[0]!.title).toBe("Remote ledger worker");
   });
 });

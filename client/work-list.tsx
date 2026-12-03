@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { WORK_STATUS_META, type WorkStatus } from "../shared/work-status";
 import { Button, SessionChip, type Theme } from "./controls";
 import { GitHubPullLink } from "./github-pull-link";
 import { useBoardLanguage, type Translate } from "./language";
-import { groupWorkItems, type WorkItem, type WorkSessionChip, type WorkStatusGroup } from "./work-items";
+import { findRemoteWorkSessionState, type WorkSessionHost, type WorkSessionStates } from "./tracked-session-targets";
+import { groupWorkItems, resolveWorkSessionChip, type WorkItem, type WorkSessionChip, type WorkStatusGroup } from "./work-items";
 
 const INITIAL_GROUP_LIMIT = 8;
 const LOAD_MORE_STEP = 12;
@@ -37,11 +38,60 @@ function sessionChipLabel(chip: WorkSessionChip, t: Translate) {
   return [chip.title, runtime || null, chip.hostLabel || null, stateLabel].filter(Boolean).join(" · ");
 }
 
-function WorkRow({ item, theme, onOpen, onOpenHostSession }: {
+function RemoteCandidateChip({ chip, states, theme, onOpenHostSession }: {
+  chip: WorkSessionChip;
+  states?: WorkSessionStates;
+  theme: Theme;
+  onOpenHostSession?: (serverId: string, agentId: string) => void;
+}) {
+  const { t } = useBoardLanguage();
+  const c = theme.colors;
+  const target = chip.remoteTarget;
+  const targetKey = target ? JSON.stringify([target.id, target.hosts.map(host => host.serverId)]) : "";
+  const [resolved, setResolved] = useState<{ key: string; match: { host: WorkSessionHost; running: boolean } | null }>();
+  useEffect(() => {
+    if (!target || !states) return;
+    let active = true;
+    void findRemoteWorkSessionState(target, states).then(match => {
+      if (active) setResolved({ key: targetKey, match: match ?? null });
+    });
+    return () => { active = false; };
+  }, [targetKey, states]);
+
+  if (!target || !states || !onOpenHostSession) {
+    return <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{sessionChipLabel(chip, t)}</Text>;
+  }
+  if (!resolved || resolved.key !== targetKey) {
+    return (
+      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+        {[chip.title, t("세션 확인 중…", "Checking session…")].join(" · ")}
+      </Text>
+    );
+  }
+  if (!resolved.match) {
+    return (
+      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+        {[chip.title, t("다른 기기 세션(미확인)", "Session on another host (unverified)")].join(" · ")}
+      </Text>
+    );
+  }
+  const activeChip = resolveWorkSessionChip(chip, resolved.match);
+  return (
+    <SessionChip
+      theme={theme}
+      label={sessionChipLabel(activeChip, t)}
+      accessibilityLabel={t(`세션 열기 · ${activeChip.title}`, `Open session · ${activeChip.title}`)}
+      onPress={() => onOpenHostSession(activeChip.serverId!, activeChip.id)}
+    />
+  );
+}
+
+function WorkRow({ item, theme, onOpen, onOpenHostSession, remoteSessionStates }: {
   item: WorkItem;
   theme: Theme;
   onOpen?: (id: string) => void;
   onOpenHostSession?: (serverId: string, agentId: string) => void;
+  remoteSessionStates?: WorkSessionStates;
 }) {
   const { t } = useBoardLanguage();
   const c = theme.colors;
@@ -69,6 +119,17 @@ function WorkRow({ item, theme, onOpen, onOpenHostSession }: {
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           {item.pull && <GitHubPullLink repo={item.pull.repo} number={item.pull.number} theme={theme} />}
           {item.sessions.map(chip => {
+            if (chip.remoteTarget) {
+              return (
+                <RemoteCandidateChip
+                  key={chip.key}
+                  chip={chip}
+                  states={remoteSessionStates}
+                  theme={theme}
+                  onOpenHostSession={onOpenHostSession}
+                />
+              );
+            }
             const open = chip.remote
               ? (chip.serverId && onOpenHostSession ? () => onOpenHostSession(chip.serverId!, chip.id) : undefined)
               : (onOpen ? () => onOpen(chip.id) : undefined);
@@ -92,11 +153,12 @@ function WorkRow({ item, theme, onOpen, onOpenHostSession }: {
   );
 }
 
-function StatusSection({ group, theme, onOpen, onOpenHostSession }: {
+function StatusSection({ group, theme, onOpen, onOpenHostSession, remoteSessionStates }: {
   group: WorkStatusGroup;
   theme: Theme;
   onOpen?: (id: string) => void;
   onOpenHostSession?: (serverId: string, agentId: string) => void;
+  remoteSessionStates?: WorkSessionStates;
 }) {
   const { t } = useBoardLanguage();
   const [expanded, setExpanded] = useState(group.defaultExpanded);
@@ -123,7 +185,7 @@ function StatusSection({ group, theme, onOpen, onOpenHostSession }: {
         <>
           <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(...meta.description)}</Text>
           {group.items.slice(0, limit).map(item => (
-            <WorkRow key={item.key} item={item} theme={theme} onOpen={onOpen} onOpenHostSession={onOpenHostSession} />
+            <WorkRow key={item.key} item={item} theme={theme} onOpen={onOpen} onOpenHostSession={onOpenHostSession} remoteSessionStates={remoteSessionStates} />
           ))}
           {group.items.length > limit && (
             <Button
@@ -138,13 +200,14 @@ function StatusSection({ group, theme, onOpen, onOpenHostSession }: {
   );
 }
 
-export function WorkList({ items, totalCount, filtered, theme, onOpen, onOpenHostSession }: {
+export function WorkList({ items, totalCount, filtered, theme, onOpen, onOpenHostSession, remoteSessionStates }: {
   items: readonly WorkItem[];
   totalCount: number;
   filtered: boolean;
   theme: Theme;
   onOpen?: (id: string) => void;
   onOpenHostSession?: (serverId: string, agentId: string) => void;
+  remoteSessionStates?: WorkSessionStates;
 }) {
   const { t } = useBoardLanguage();
   const c = theme.colors;
@@ -176,6 +239,7 @@ export function WorkList({ items, totalCount, filtered, theme, onOpen, onOpenHos
               theme={theme}
               onOpen={onOpen}
               onOpenHostSession={onOpenHostSession}
+              remoteSessionStates={remoteSessionStates}
             />
           ))}
         </View>
