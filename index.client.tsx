@@ -6,6 +6,7 @@ import { useRpc, type PluginClientContext, type PluginScreenProps, type PluginSi
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { boardScope, boardSnapshot, saveNote, setReporting } from "./shared/contract";
+import { boardTasks, importOpenPullTasks, saveBoardTask, type BoardTasksView, type ImportOpenPullTasksInput, type SaveTaskInput } from "./shared/tasks";
 import { BoardLanguageProvider, useBoardLanguage } from "./client/language";
 import { BoardView } from "./client/board";
 import { NoteEditor } from "./client/note-editor";
@@ -17,10 +18,16 @@ import type { NoteInput, Snapshot } from "./client/model";
 
 function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
   const getBoard = useRpc(boardSnapshot);
+  const getTasks = useRpc(boardTasks);
+  const saveTaskRpc = useRpc(saveBoardTask);
+  const importPullTasksRpc = useRpc(importOpenPullTasks);
   const readyRpc = useRpc(boardReadiness);
   const readyRef = useRef(readyRpc);
   readyRef.current = readyRpc;
+  const tasksRef = useRef(getTasks);
+  tasksRef.current = getTasks;
   const [readiness, setReadiness] = useState<BoardReadiness | null>(null);
+  const [tasksView, setTasksView] = useState<BoardTasksView | null>(null);
   const save = useRpc(saveNote);
   const changeReporting = useRpc(setReporting);
   const configure = useRpc(boardScope);
@@ -37,13 +44,25 @@ function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
 
+  const refreshTasks = useCallback(async () => {
+    try {
+      const nextTasks = await tasksRef.current({});
+      if (active.current) setTasksView(nextTasks);
+    } catch {
+      // Older server bundles may not expose board.tasks yet; keep preview mode working.
+    }
+  }, []);
+
   const refresh = useCallback(async (background = false, fresh = true) => {
     if (!active.current || (pending.current && background)) return;
     const request = ++latest.current;
     pending.current = true;
     if (!background) setLoading(true);
     try {
-      const next = await read.current(fresh ? { fresh: true } : {});
+      const [next] = await Promise.all([
+        read.current(fresh ? { fresh: true } : {}),
+        refreshTasks(),
+      ]);
       if (active.current && request === latest.current) {
         setSnapshot(next);
         publishDecisionCount(host.id, decisionCount(next));
@@ -58,7 +77,7 @@ function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
         setLoading(false);
       }
     }
-  }, [host.id]);
+  }, [host.id, refreshTasks]);
 
   useEffect(() => {
     active.current = true;
@@ -85,9 +104,19 @@ function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
     await refresh();
     return result;
   };
+  const onSaveTask = async (input: SaveTaskInput) => {
+    const result = await saveTaskRpc(input);
+    await refreshTasks();
+    return result;
+  };
+  const onImportOpenPulls = async (pulls: ImportOpenPullTasksInput["pulls"]) => {
+    const result = await importPullTasksRpc({ pulls });
+    await refreshTasks();
+    return result;
+  };
   const session = editing && snapshot?.sessions.find((row) => row.id === editing);
   return <>
-    <BoardView hostId={host.id} hostLabel={host.label} onOpenHostSession={navigation ? (serverId, agentId) => navigation.openAgent({ serverId, agentId }) : undefined} layout={layout} theme={theme} snapshot={snapshot} readiness={readiness} loading={loading} updatedAt={updatedAt} error={scopeError || error}
+    <BoardView hostId={host.id} hostLabel={host.label} onOpenHostSession={navigation ? (serverId, agentId) => navigation.openAgent({ serverId, agentId }) : undefined} layout={layout} theme={theme} snapshot={snapshot} readiness={readiness} tasksView={tasksView} onSaveTask={onSaveTask} onImportOpenPulls={onImportOpenPulls} loading={loading} updatedAt={updatedAt} error={scopeError || error}
       changing={changing} coordinator={snapshot?.coordinator}
       onProject={(projectId, enabled) => void updateScope({kind: "project", projectId, enabled})}
       onCoordinator={sessionId => void updateScope({kind: "coordinator", sessionId})}

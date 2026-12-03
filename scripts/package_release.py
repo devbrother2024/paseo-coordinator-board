@@ -38,7 +38,7 @@ required = {
     "client/history-markdown.tsx", "client/vendor/marked/marked.js", "third-party/marked/LICENSE", "client/reply-history.tsx", "client/history-sessions.ts", "shared/reply-history.ts",
     "client/permission-request-summary.tsx", "shared/permission-summary.ts", "shared/shell-permission-command.ts",
     "shared/permission-read-options.ts", "shared/permission-read-paths.ts", "shared/permission-command-effects.ts",
-    "shared/work-status.ts", "client/work-items.ts", "client/work-list.tsx",
+    "shared/work-status.ts", "shared/tasks.ts", "server/tasks.ts", "client/work-items.ts", "client/task-items.ts", "client/work-list.tsx", "client/task-editor.tsx",
     "package.json", "LICENSE", "OVERVIEW.md", "README.md", "templates/coordinator-session.md",
     "third-party/better-paseo/LICENSE", "THIRD_PARTY_NOTICES.md", "assets/preview.png",
 }
