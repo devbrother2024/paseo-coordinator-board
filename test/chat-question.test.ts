@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { askedQuestions, chatCardView, chatQuestionStateSchema, BOARD_REPLY_KIND, boardReply, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, answerPicks, foldedAnswer, chatQuestionItem, chatQuestionSchema, messageKey, questionAnswer } from "../shared/chat-question";
+import { askedQuestions, boardMessageKind, chatCardView, chatQuestionStateSchema, BOARD_REPLY_KIND, boardReply, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, answerPicks, foldedAnswer, chatQuestionItem, chatQuestionSchema, messageKey, questionAnswer } from "../shared/chat-question";
 
 const block = "```board-question\n" + JSON.stringify({ questions: [
   { id: "Q1", text: "Where should the cache live?", options: [{ key: "A", text: "Memory", recommended: true }, { key: "B", text: "Disk" }] },
@@ -62,7 +62,7 @@ test("a question message is answered by the first message from the person after 
 });
 
 test("only the board's own reply shape is read as a board reply", () => {
-  expect(boardReply(reply)).toEqual({ heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", asked: [] });
+  expect(boardReply(reply)).toEqual({ heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", asked: [], action: "reply" });
   expect(boardReply("Just words")).toBeNull();
   expect(boardReply("[Coordinator Board · x]\n{not json}\n\nhi")).toBeNull();
   expect(boardReply("[Coordinator Board · x]\n{\"cardId\":\"c\"}\n\nhi")).toBeNull();
@@ -72,7 +72,7 @@ test("only the board's own reply shape is read as a board reply", () => {
 test("a board reply in the conversation shows the person's words and keeps the full message behind a toggle", () => {
   const item = boardReplyItem(reply)!.items[0];
   expect(item).toMatchObject({ type: "plugin", kind: BOARD_REPLY_KIND, version: 1,
-    data: { heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", text: reply, asked: [] } });
+    data: { heading: "app · Cache", answer: "Q1 · Where should the cache live?: A · Memory", text: reply, asked: [], kind: "reply" } });
   expect(boardReplyMessageSchema.safeParse(item.data).success).toBe(true);
   // A message the person typed is left as Paseo draws it.
   expect(boardReplyItem("Go with disk")).toBeUndefined();
@@ -171,4 +171,14 @@ test("a later reply never replaces a question's first answer, and reopening last
   expect(chatCardView(later, block, {}, first.seen)).toMatchObject({ folded: true, done: [true, true], picks: { 0: ["A"], 1: ["B"] } });
   // What the input holds shows for an open question.
   expect(chatCardView(partial, block, { 1: ["A"] }, null).picks).toEqual({ 0: ["A"], 1: ["A"] });
+});
+
+test("a request the board sent for the person is labelled as a request, not as their answer", () => {
+  // 2026-12-02: a recommendation request to the coordinator read as "Reply sent from the board · Answering".
+  const request = "[Coordinator Board · app · Cache]\n" + JSON.stringify({ cardId: "c", action: "coordinate", questions: [{ text: "Cache?" }] }) +
+    "\n\nReview only this decision card.";
+  expect(boardReplyItem(request)!.items[0].data).toMatchObject({ kind: "request", asked: ["Cache?"] });
+  expect(boardMessageKind("question")).toBe("question");
+  expect(boardMessageKind("reply")).toBe("reply");
+  expect(boardMessageKind("anything else")).toBe("reply");
 });

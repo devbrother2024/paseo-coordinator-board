@@ -128,12 +128,14 @@ test("sessions already in the active list need no further lookup", () => {
   expect(listedSessionReach(undefined)).toBe("ok");
 });
 
-test("only a reachable session takes board input, while closed and failed sessions can still be opened", () => {
+test("a reachable or resting (closed) session takes board input, while failed sessions can still be opened", () => {
+  // 2026-12-02: a coordinator that was only resting (closed) got a "replace the coordinator" banner and its requests were
+  // blocked. Paseo wakes a closed session when a message arrives, so closed is not unreachable.
   for (const state of coordinatorReachStates) {
-    expect(receivesBoardInput(state)).toBe(state === "ok");
+    expect(receivesBoardInput(state)).toBe(state === "ok" || state === "closed");
     expect(opensSession(state)).toBe(["ok", "closed", "error", "unknown"].includes(state));
     // A failed check never stops a reply: the session may be fine.
-    expect(blocksReplies(state)).toBe(!["ok", "unknown"].includes(state));
+    expect(blocksReplies(state)).toBe(!["ok", "closed", "unknown"].includes(state));
   }
 });
 
@@ -147,7 +149,10 @@ const ko = (korean: string) => korean, en = (_: string, english: string) => engl
 test("every unreachable state explains itself and its recovery in both languages", () => {
   expect(reachNotice({ state: "ok" }, ko)).toBeNull();
   expect(reachNotice(undefined, ko)).toBeNull();
-  for (const state of coordinatorReachStates.filter(s => s !== "ok")) {
+  // A resting (closed) session is not unreachable: no notice, no replace prompt.
+  expect(reachNotice({ state: "closed" }, ko)).toBeNull();
+  expect(reachNotice({ state: "closed" }, en, "owner")).toBeNull();
+  for (const state of coordinatorReachStates.filter(s => s !== "ok" && s !== "closed")) {
     for (const t of [ko, en]) {
       const notice = reachNotice({ state, directory: folder }, t)!;
       expect(notice.title.length).toBeGreaterThan(8);

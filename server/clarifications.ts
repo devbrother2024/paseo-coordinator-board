@@ -16,7 +16,7 @@ import type { PreferenceStore, Preferences } from "./preferences";
 import type { SessionRow, Note } from "../shared/contract";
 import type { Evidence } from "./conversation";
 import { isCurrentMembership, managedSessions } from "./session-links";
-import { canReceiveBoardInput, discoverSessions, permissionVersion } from "./discovery";
+import { canTakePersonInput, discoverSessions, permissionVersion } from "./discovery";
 import { isManagedCoordinator } from "./preferences";
 import { discoverBoardSessions } from "./board-sessions";
 import { withAssignmentHost } from "./host-assignment";
@@ -192,12 +192,18 @@ export class ClarificationSender {
         !destination ||
         destination.id !== input.recipientId ||
         destination.archivedAt ||
-        destination.internal || destination.status==="closed" || destination.status==="error"
+        destination.internal ||
+        destination.status === "error"
       )
         throw Error("질문을 받을 수 있는 대기 중인 세션을 확인해 주세요.");
       const view = await this.getView(sdk, input.card);
       const target = clarificationTarget(input.card, view);
       if (!target || target.recipientId !== input.recipientId) throw Error(changed);
+      // A resting coordinator still takes a question the person wrote. A closed work session does not.
+      const coordinatorTarget =
+        target.recipientId === view.coordinator || target.recipientId === target.sourceCoordinatorId;
+      if (destination.status === "closed" && !(coordinatorTarget && canTakePersonInput(destination, false)))
+        throw Error("질문을 받을 수 있는 대기 중인 세션을 확인해 주세요.");
       const original = sourceQuestion(input.card);
       const source = target.sourceHost ? undefined : view.sessions.find((s) =>
         s.id === target.sourceSessionId && s.projectId === (original?.projectId ?? input.card.projectId)
@@ -212,7 +218,8 @@ export class ClarificationSender {
         if (!live || live.id !== sessionId || live.archivedAt || live.internal) throw Error(changed);
         if (
           sessionId === input.recipientId &&
-          !canReceiveBoardInput(live,target.recipientId===view.coordinator || target.recipientId===target.sourceCoordinatorId)
+          // A question the person wrote: a resting (closed) recipient wakes for it.
+          !canTakePersonInput(live,target.recipientId===view.coordinator || target.recipientId===target.sourceCoordinatorId)
         )
           throw Error(changed);
         if (

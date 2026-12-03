@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sendDecision, type DecisionInput } from "../shared/decision-actions";
-import { requestRecommendation } from "../shared/recommendation";
-import { registerRecommendation } from "../server/recommendation";
+import { ADVICE_WAIT_MS, requestRecommendation } from "../shared/recommendation";
+import { recommendationPrompt, registerRecommendation } from "../server/recommendation";
 import { ConversationReader } from "../server/conversation";
 import { decorateDecision, DecisionSender } from "../server/decisions";
 import { discoverSessions } from "../server/discovery";
@@ -424,4 +424,148 @@ test("canceling a held conversation reply prevents delivery after the worker bec
   await restarted.resume(f.sdk);
   expect(f.prefs.read().queuedDecisions).toEqual({});
   expect(f.sent).toBeEmpty();
+});
+
+test("a card whose session is closed still takes a reply, and the reply wakes that session", async () => {
+  // 2026-12-01: a closed (resting) session's card showed "the session ended, no reply can be sent" with no input.
+  // Paseo resumes a closed session when it receives a message, so the person's reply goes to it.
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  const card = await f.row();
+  expect(card.keptQuestion?.ended).toBe(true);
+  expect(card.decision?.source).toBe("conversation");
+  await f.send({ version: card.decision.version });
+  expect(f.sent.map(item => item.id)).toEqual(["worker"]);
+  expect(f.sent[0].text).toContain("한 줄로 해 주세요.");
+  // A coordination request from the same card goes to the coordinator.
+  const g = await fixture();
+  g.actors.worker.status = "closed";
+  const other = await g.row();
+  await g.send({ version: other.decision.version, action: "coordinate", recipientId: "coordinator", text: "이 세션 대신 처리해 줘" });
+  expect(g.sent.map(item => item.id)).toEqual(["coordinator"]);
+  // A closed session waiting on a permission or in error still takes nothing.
+  const h = await fixture();
+  h.actors.worker.status = "closed";
+  const waiting = await h.row();
+  h.actors.worker.attentionReason = "error";
+  await expect(h.send({ version: waiting.decision.version })).rejects.toThrow();
+  expect(h.sent).toEqual([]);
+});
+
+test("a reply to a closed session's card reads its record fresh, after a restart or when closing moved its timestamp", async () => {
+  // Codex on #81: the delivery read only the cache for a closed session, so an empty cache (plugin restart) or a new
+  // close timestamp turned every reply into "changed".
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  const card = await f.row();
+  const version = card.decision.version;
+  // Closing moved the timestamp after the card was shown: the cached excerpt no longer matches.
+  f.actors.worker.updatedAt = "2";
+  await f.row();
+  await f.send({ version, requestKey: "send-000000002" });
+  expect(f.sent.map(item => item.id)).toEqual(["worker"]);
+  // A restarted plugin: a new reader with nothing cached.
+  const g = await fixture();
+  g.actors.worker.status = "closed";
+  const shown = await g.row();
+  const restarted = new DecisionSender(g.prefs, g.notes, new ConversationReader());
+  await restarted.send(g.sdk, sendDecision.input.parse({ ...g.input, version: shown.decision.version, requestKey: "send-000000003" }));
+  expect(g.sent.map(item => item.id)).toEqual(["worker"]);
+});
+
+test("a session stopped on an error is marked on its row, so its card shows no reply box", async () => {
+  // Bugbot on #81: a listed closed session stopped on an error looked resting and offered a reply the server refuses.
+  const f = await fixture();
+  f.actors.worker.status = "closed";
+  f.actors.worker.attentionReason = "error";
+  const rows = await discoverSessions(f.sdk);
+  expect(rows.find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+  f.actors.worker.attentionReason = null;
+  expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBeUndefined();
+  f.actors.worker.status = "error";
+  expect((await discoverSessions(f.sdk)).find(row => row.id === "worker")?.stoppedOnError).toBe(true);
+});
+
+test("asking a coordinator again sends a new recommendation request instead of matching the first", async () => {
+  // Bugbot on #85: Ask again minted a new key, but the same card, version and text matched the first request.
+  const f = await fixture();
+  const card = await f.row();
+  const ask = (attempt: number, requestKey: string) => f.send({ version: card.decision.version, action: "coordinate", recipientId: "coordinator",
+    text: recommendationPrompt("worker", "ko", attempt), requestKey });
+  await ask(1, "advice-000000001");
+  await ask(1, "advice-000000002");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(1);
+  await ask(2, "advice-000000003");
+  const sent = f.sent.filter(item => item.id === "coordinator");
+  expect(sent).toHaveLength(2);
+  expect(sent[1].text).toContain("다시 요청(2번째)");
+  expect(recommendationPrompt("worker", "en", 3)).toContain("Asked again (3rd time)");
+  expect(recommendationPrompt("worker", "ko")).not.toContain("다시 요청");
+});
+
+test("a new recommendation request after the board reopens is numbered from what the host sent, and a retry is not", async () => {
+  // Codex on #85: a reopened board counted from 1 again, repeated an earlier request's text and nothing was sent.
+  const f = await fixture();
+  let handler;
+  registerRecommendation({handle(contract, fn) { handler = fn; }}, f.sender);
+  const request = (requestKey: string) => handler(requestRecommendation.input.parse({ sessionId:"worker", projectId:"project",
+    version:f.input.version, requestKey, coordinator:"coordinator", language:"ko" }), {paseo:f.sdk});
+  const age = () => f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  await request("advice-first-0001");
+  // Pressed again within the wait (a fresh key from a reopened board): the same request, nothing new is sent.
+  await request("advice-early-0009");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(1);
+  // The board reopened after the wait: a fresh view, a fresh key, no memory of the first request.
+  age();
+  await request("advice-after-0002");
+  const sent = f.sent.filter(item => item.id === "coordinator");
+  expect(sent).toHaveLength(2);
+  expect(sent[0].text).not.toContain("다시 요청");
+  expect(sent[1].text).toContain("다시 요청(2번째)");
+  // A retry of the same request matches its first delivery instead of becoming a third.
+  await request("advice-after-0002");
+  expect(f.sent.filter(item => item.id === "coordinator")).toHaveLength(2);
+  age();
+  await request("advice-third-0003");
+  expect(f.sent.filter(item => item.id === "coordinator").at(-1).text).toContain("다시 요청(3번째)");
+});
+
+test("a fresh recommendation key after the wait confirms the pending attempt before sending another", async () => {
+  const f = await fixture();
+  let handler;
+  const register = (sender: DecisionSender) => registerRecommendation({handle(_contract, fn) { handler = fn; }}, sender);
+  const request = (requestKey: string, language: "ko" | "en" = "ko") => handler(requestRecommendation.input.parse({
+    sessionId: "worker", projectId: "project", version: f.input.version, requestKey, coordinator: "coordinator", language,
+  }), {paseo: f.sdk});
+  const age = () => f.prefs.change(scope => { for (const receipt of Object.values(scope.decisionReceipts)) {
+    if (receipt.activity) receipt.activity.at = new Date(Date.now() - ADVICE_WAIT_MS - 1000).toISOString();
+  } });
+  register(f.sender);
+  await request("advice-first-0001");
+  age();
+  f.state.loseReceipt = true;
+  await expect(request("advice-second-0002")).rejects.toThrow("전송 결과");
+  const pending = f.sent[1];
+  expect(pending.text).toContain("다시 요청(2번째)");
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("pending");
+
+  age();
+  f.state.loseReceipt = false;
+  register(new DecisionSender(f.prefs, f.notes, new ConversationReader()));
+  const visible = f.timelines.coordinator.pop();
+  await expect(request("advice-unconfirmed-0003")).rejects.toThrow("이전 전송 결과를 확인하지 못했습니다");
+  expect(f.sent).toHaveLength(2);
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("pending");
+  f.timelines.coordinator.push(visible);
+  const recovered = await request("advice-reopened-0004", "en");
+  expect(recovered.messageId).toBe(pending.messageId);
+  expect(f.prefs.read().decisionReceipts[pending.messageId].status).toBe("sent");
+  expect(f.sent).toHaveLength(2);
+
+  const next = await request("advice-third-0005", "en");
+  expect(next.messageId).not.toBe(pending.messageId);
+  expect(f.sent).toHaveLength(3);
+  expect(f.sent[2].text).toContain("Asked again (3rd time)");
 });

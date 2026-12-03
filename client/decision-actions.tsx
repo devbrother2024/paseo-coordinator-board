@@ -1,9 +1,9 @@
 import { useDecisionInteraction } from "./decision-editing";
 import { useRpc } from "@getpaseo/plugin/client";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import { changedDecisionMessage, sendDecision, type DecisionInput } from "../shared/decision-actions";
-import { requestRecommendation } from "../shared/recommendation";
+import { ADVICE_WAIT_MS, adviceStatus, requestRecommendation } from "../shared/recommendation";
 import { HistoryMarkdown } from "./history-markdown";
 import { DecisionReplyInput } from "./decision-reply";
 import { SendButton } from "./send-input";
@@ -61,6 +61,16 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
   const [questionOpen, setQuestionOpen] = useState(false);
   const [titleHeights, setTitleHeights] = useState<{ fullHeight?: number; shownHeight?: number }>({});
   const [requestedFrom, setRequestedFrom] = useState<string | null>(null);
+  const [requestedAt, setRequestedAt] = useState<number | null>(null);
+  const [, setTick] = useState(0);
+  // Re-render when the wait for a requested recommendation runs out.
+  useEffect(() => {
+    if (requestedAt === null) return;
+    const left = ADVICE_WAIT_MS - (Date.now() - requestedAt);
+    if (left <= 0) return;
+    const timer = setTimeout(() => setTick(n => n + 1), left + 50);
+    return () => clearTimeout(timer);
+  }, [requestedAt]);
   const recommendationKey = useRef({ recipient: "", key: "" });
   const [selection, setSelection] = useState<number | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
@@ -132,8 +142,9 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
     } finally { pending.current = false; setBusy(false); }
   }
   async function requestAdvice() {
-    if (!decision || formal || !coordinator || decision.recommendation || decision.needsInput || pending.current || requestedFrom === coordinator) return;
-    if (recommendationKey.current.recipient !== coordinator) {
+    if (!decision || formal || !coordinator || decision.recommendation || decision.needsInput || pending.current || adviceSent) return;
+    // A request asked again after the wait ran out is a new request, not a retry of the first.
+    if (recommendationKey.current.recipient !== coordinator || advice === "late") {
       recommendationKey.current = { recipient: coordinator, key: "advice-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) };
     }
     pending.current = true; setBusy(true); setError(null);
@@ -142,6 +153,7 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
         version: decision.version, coordinator, language, requestKey: recommendationKey.current.key });
       if (!result.ok || result.recipientId !== coordinator) throw Error();
       setRequestedFrom(coordinator);
+      setRequestedAt(Date.now());
     } catch {
       setError(["추천 요청을 확인하지 못했습니다. 최신 카드와 코디네이터를 확인해 주세요.",
         "Could not confirm the recommendation request. Check the current card and coordinator."]);
@@ -178,7 +190,8 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
     setTitleHeights(prior => prior[key] === height ? prior : { ...prior, [key]: height });
   };
   const context = [parts.lead, decision?.contextMarkdown].filter(Boolean).join("\n\n") || undefined;
-  const adviceSent = !!coordinator && requestedFrom === coordinator;
+  const advice = !!coordinator && requestedFrom === coordinator ? adviceStatus(requestedAt, Date.now()) : "none";
+  const adviceSent = advice === "waiting";
   const disclose = (label: string, expanded: boolean, onPress: () => void) =>
     <Pressable accessibilityRole="button" accessibilityLabel={named(label).accessibilityLabel} accessibilityState={{ expanded }}
       style={{ paddingVertical: 6, paddingHorizontal: 3 }} onPress={onPress}>
@@ -214,10 +227,20 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
       <Button theme={theme} {...named(t(...completion.label))} disabled={busy || replyPhotos.reading}
         onPress={() => { setError(null); setCoordination({ recipientId: coordinator!, text: t(...completion.text) }); }} />
     </View>}
-    {kept?.ended ? <Text style={{ color: c.foregroundMuted }}>
-      {t("세션이 끝났거나 찾을 수 없어 답을 보낼 수 없습니다. 코디네이터가 처리 여부를 판단합니다.",
-        "The session ended or cannot be found, so no reply can be sent. The coordinator judges whether it was handled.")}
-    </Text> : formal || !decision ? formal && (pendingRequests ?? <Text style={{ color: c.foregroundMuted }}>
+    {/* A closed session is resting: a reply wakes it, so the card keeps its input (2026-12-01). A session the board can no
+        longer find (archived, deleted, unreachable) takes no reply: the card says so and how to close it. */}
+    {kept?.blocked ? <Text style={{ color: c.foregroundMuted }}>
+      {kept.blocked === "gone"
+        ? t("세션이 보관·삭제됐거나 연결할 수 없어 답을 보낼 수 없습니다. 처리됐으면 근거·이력 보기의 처리된 것으로 직접 닫기로 닫아 주세요.",
+          "The session was archived, deleted or cannot be reached, so no reply can be sent. If it was handled, close it with Close as handled yourself under Evidence and history.")
+        : t("세션이 오류로 멈춰 답을 보낼 수 없습니다. 작업 세션을 열어 오류를 확인해 주세요. 처리됐으면 근거·이력 보기의 처리된 것으로 직접 닫기로 닫아 주세요.",
+          "The session stopped on an error, so no reply can be sent. Open the work session to check the error. If it was handled, close it with Close as handled yourself under Evidence and history.")}
+    </Text> : <>
+    {kept?.resting && !formal && decision && <Text style={{ color: c.foregroundMuted }}>
+      {t("세션이 쉬고 있습니다. 답을 보내면 세션이 다시 깨어나 받습니다.",
+        "The session is resting. Sending a reply wakes it up to take the reply.")}
+    </Text>}
+    {formal || !decision ? formal && (pendingRequests ?? <Text style={{ color: c.foregroundMuted }}>
       {t("승인 요청은 작업 세션에서 확인해 주세요.", "Review the approval request in the work session.")}
     </Text>) : <>
 
@@ -278,7 +301,13 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
         <View style={{ ...wrap, alignItems: "center" }}>
           {!proposed && !decision.needsInput && coordinator && (adviceSent
             ? <Text accessibilityLiveRegion="polite" style={{ color: c.statusSuccess }}>{t("추천 요청됨 · 코디네이터 답변 대기", "Recommendation requested · Awaiting coordinator")}</Text>
-            : <Button theme={theme} {...named(t("코디네이터에 추천 요청", "Ask coordinator for a recommendation"))} disabled={busy} onPress={() => void requestAdvice()} />)}
+            : <>
+              {advice === "late" && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                {t("코디네이터가 아직 추천을 남기지 않았습니다.", "The coordinator has not left a recommendation yet.")}
+              </Text>}
+              <Button theme={theme} {...named(advice === "late" ? t("추천 다시 요청", "Ask again") : t("코디네이터에 추천 요청", "Ask coordinator for a recommendation"))}
+                disabled={busy} onPress={() => void requestAdvice()} />
+            </>)}
           {(canRestore || canCoordinate) && disclose(showMethods ? t("다른 방법 접기", "Hide alternatives") : t("다른 방법", "Other actions"), showMethods, () => setShowMethods(v => !v))}
         </View>
         {showMethods && <View style={wrap}>
@@ -300,6 +329,7 @@ export function DecisionActions({ card, theme, hostLabel, coordinator, coordinat
           <Button theme={theme} {...named(t("취소", "Cancel"))} disabled={busy || editorPhotos.reading} onPress={() => { setCoordination(null); setError(null); editorPhotos.clear(); }} />
         </View>
       </View>}
+    </>}
     </>}
     {(formal || !decision) && renderClarification?.("ask")}
     <View style={{ alignItems: "flex-start", gap: 4 }}>

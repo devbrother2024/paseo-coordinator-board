@@ -13,7 +13,7 @@ import { canChangeQueue, type QueueAction } from "../shared/busy-delivery";
 import type { WorkImage } from "../shared/work-images";
 import { classify, ConversationReader, scanOf } from "./conversation";
 import { isCurrentMembership, managedSessions } from "./session-links";
-import { canReceiveBoardInput } from "./discovery";
+import { canReceiveBoardInput, canWakeForReply } from "./discovery";
 import { discoverBoardSessions } from "./board-sessions";
 import { withAssignmentHost } from "./host-assignment";
 import type { NoteStore } from "./notes";
@@ -33,7 +33,7 @@ function requireScope(scope: Preferences, input: DecisionInput) {
   if (!scope.projects.includes(input.projectId) || !recipient || recipient !== input.recipientId) throw Error(changed);
 }
 
-function messageUuid(key: string) {
+export function messageUuid(key: string) {
   const h = hash(["coordinator-board/decision", key]);
   return [h.slice(0, 8), h.slice(8, 12), "4" + h.slice(13, 16), "8" + h.slice(17, 20), h.slice(20, 32)].join("-");
 }
@@ -46,6 +46,11 @@ export class DecisionSender {
   constructor(private store: PreferenceStore, private notes: NoteStore, private reader: ConversationReader) {
     this.queuePhotos = join(store.directory,"queued-conversation-photos");
     this.sessionPhotos = new SessionPhotoStore(join(store.directory, "session-photos"));
+  }
+
+  /** What the host already sent from cards, read-only. */
+  receipts() {
+    return this.store.read().decisionReceipts;
   }
 
   send(paseo: Sdk, input: DecisionInput): Promise<Receipt> {
@@ -135,9 +140,12 @@ export class DecisionSender {
 
     const activeReply = row.status === "running" && input.action === "reply" && row.id === destination.id;
     if (queuedId && (row.status==="closed" || row.status==="error")) throw Error(changed);
-    if (row.nativePending || (row.status !== "idle" && !activeReply)) throw Error(blocked);
+    // A closed session is resting: the person's reply wakes it (2026-12-01: its cards showed no input).
+    const resting = row.status === "closed" && !queuedId;
+    if (row.nativePending || (row.status !== "idle" && !activeReply && !resting)) throw Error(blocked);
     requireScope(this.store.read(), input);
-    const evidence = await this.reader.read(paseo, row, true, {openReply:activeReply});
+    // A resting session's record is read fresh: the cache may be empty (plugin restart) or older than its close.
+    const evidence = await this.reader.read(paseo, row, true, {openReply:activeReply, closed:resting});
     if (!evidence) throw Error(changed);
     const targets = row.id === destination.id ? [destination] : [row, destination];
     const latest = await Promise.all(targets.map(target => {
@@ -148,7 +156,8 @@ export class DecisionSender {
       if (!agent || agent.id !== id || agent.internal || agent.archivedAt) throw Error(changed);
       const runningReply = activeReply && agent.status === "running" && agent.activeTurn &&
         !agent.pendingPermissions.length && agent.attentionReason !== "permission" && agent.attentionReason !== "error";
-      if (!runningReply && !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId)) throw Error(blocked);
+      if (!runningReply && !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId) &&
+        !(!queuedId && canWakeForReply(agent))) throw Error(blocked);
       if (id === input.sessionId && row.activityAt !== agent.updatedAt) throw Error(changed);
     }
     const note = this.notes.visible(new Set([row.id]))[row.id];

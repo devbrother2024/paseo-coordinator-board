@@ -230,7 +230,11 @@ export function recordedSessionRows(prefs: Preferences, selected: ReadonlySet<st
     if (discovered.has(id) || !selected.has(saved.projectId)) continue;
     const row: SessionRow = { id, title: saved.title, projectId: saved.projectId, projectTitle: saved.projectTitle, workspaceTitle: saved.workspaceTitle,
       model: null, status: "closed", lane: "idle", detail: "", ...(saved.serverId ? { serverId: saved.serverId } : {}) };
-    if (applyRecordedQuestions(row, prefs, ledger, now) && row.lane === "human") rows.push(row);
+    if (applyRecordedQuestions(row, prefs, ledger, now) && row.lane === "human") {
+      // Not listed: archived, deleted or unreachable. Unlike a resting closed session, no reply can wake it.
+      if (row.keptQuestion) row.keptQuestion = { ...row.keptQuestion, gone: true };
+      rows.push(row);
+    }
   }
   return rows;
 }

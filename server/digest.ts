@@ -1,4 +1,4 @@
-import { canReceiveBoardInput } from "./discovery";
+import { canTakePersonInput } from "./discovery";
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
 import { photoDigest } from "./reply-photos";
@@ -42,7 +42,8 @@ export async function sendCoordinatorRequest(
     !snapshot ||
     snapshot.archivedAt ||
     snapshot.internal ||
-    !canReceiveBoardInput(snapshot,options.allowActiveCoordinator===true)
+    // Both callers are a person's press (a work request, a digest request): a resting (closed) coordinator wakes for it.
+    !canTakePersonInput(snapshot,options.allowActiveCoordinator===true)
   ) {
     throw new Error("코디네이터가 대기 상태일 때 요청할 수 있습니다. 세션에서 현재 작업을 확인하세요.");
   }

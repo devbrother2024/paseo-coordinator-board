@@ -34,7 +34,7 @@ export function messageKey(text: string) {
 
 // A reply the board sent for a card: its heading line, the board's context as JSON, a blank line, then the person's
 // words. Anything else is not one.
-export function boardReply(text: string): { heading: string; answer: string; asked: string[] } | null {
+export function boardReply(text: string): { heading: string; answer: string; asked: string[]; action: string } | null {
   const found = /^\[Coordinator Board · ([^\]\n]*)\]\n(\{[^\n]*\})\n\n([\s\S]*)$/.exec(text);
   if (!found) return null;
   let context: { action?: unknown; questions?: unknown };
@@ -42,7 +42,7 @@ export function boardReply(text: string): { heading: string; answer: string; ask
     context = JSON.parse(found[2]);
     if (!context || typeof context !== "object" || typeof context.action !== "string") return null;
   } catch { return null; }
-  return { heading: found[1], answer: found[3], asked: askedQuestions(context.questions, found[3]) };
+  return { heading: found[1], answer: found[3], asked: askedQuestions(context.questions, found[3]), action: String(context.action).slice(0, 32) };
 }
 
 const MAX_ASKED = 3;
@@ -142,13 +142,19 @@ export const chatQuestionState = defineRpc({
 
 // The board's own replies in a session's conversation show the person's words, not the board's context JSON.
 export const BOARD_REPLY_KIND = "board-reply-message";
-export const boardReplyMessageSchema = z.object({ heading: z.string(), answer: z.string(), text: z.string(), asked: z.array(z.string()).max(4) });
+// `kind` says what the person sent through the card: an answer, a question about the card, or a request to the
+// coordinator (coordination, recommendation). Only an answer is labelled as a reply.
+export const boardReplyMessageSchema = z.object({ heading: z.string(), answer: z.string(), text: z.string(), asked: z.array(z.string()).max(4),
+  kind: z.enum(["reply", "question", "request"]) });
+export function boardMessageKind(action: string): "reply" | "question" | "request" {
+  return action === "question" ? "question" : action === "coordinate" ? "request" : "reply";
+}
 export type BoardReplyMessage = z.infer<typeof boardReplyMessageSchema>;
 
 export function boardReplyItem(text: string) {
   const reply = boardReply(text);
   if (!reply) return undefined;
-  const data: BoardReplyMessage = { heading: reply.heading, answer: reply.answer, text, asked: reply.asked };
+  const data: BoardReplyMessage = { heading: reply.heading, answer: reply.answer, text, asked: reply.asked, kind: boardMessageKind(reply.action) };
   return { items: [{ type: "plugin" as const, kind: BOARD_REPLY_KIND, version: 1, data }] };
 }
 
