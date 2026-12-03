@@ -569,4 +569,97 @@ describe("buildWorkItems", () => {
     expect(ledgerItem.sessions.map(s => s.id)).toEqual(["remote-assigned-ledger"]);
     expect(ledgerItem.sessions[0]!.title).toBe("Remote ledger worker");
   });
+
+  test("keeps merge-ready PR in for-review when running owner, ledger, or remote snapshot session lacks workspacePull (branch-unknown)", () => {
+    const prOwner = makePr({
+      number: 90,
+      title: "Owner running without workspacePull",
+      headBranch: "feat/owner-unknown",
+      judgment: {
+        verdict: "ready",
+        reason: "Verified",
+        at: "2026-12-03T05:10:00Z",
+        ownerSessionId: "owner-no-ws",
+      },
+    });
+    const prLedger = makePr({
+      number: 91,
+      title: "Ledger session running without workspacePull",
+      headBranch: "feat/ledger-unknown",
+    });
+    const prRemote = makePr({
+      number: 92,
+      title: "Remote snapshot session running without workspacePull",
+      headBranch: "feat/remote-unknown",
+    });
+    const ownerRunningNoWs = makeSession({
+      id: "owner-no-ws",
+      title: "Running owner without workspace",
+      status: "running",
+      lane: "running",
+    });
+    const ledgerRunningNoWs = makeSession({
+      id: "ledger-no-ws",
+      title: "Running ledger worker without workspace",
+      status: "running",
+      lane: "running",
+    });
+    const remoteRunningNoWs = makeSession({
+      id: "remote-no-ws",
+      serverId: "peer-a",
+      title: "Running remote worker without workspace",
+      status: "running",
+      lane: "running",
+    });
+    const localLedgerCard = makeLedger({
+      id: "merge-91",
+      key: "ledger-merge-91",
+      kind: "merge",
+      mergeTarget: { repo: "owner/alpha", number: 91 },
+      matchedPull: { repo: "owner/alpha", number: 91 },
+      sessionId: "ledger-no-ws",
+    });
+    const remoteLedgerCard = makeLedger({
+      id: "merge-92",
+      key: "ledger-merge-92",
+      kind: "merge",
+      mergeTarget: { repo: "owner/alpha", number: 92 },
+      matchedPull: { repo: "owner/alpha", number: 92 },
+      sessionId: "remote-no-ws",
+      sessionHost: "peer-a",
+    });
+    const holds = new Map<string, MergeHold>([
+      ["owner/alpha#90", "branch-unknown"],
+      ["owner/alpha#91", "branch-unknown"],
+      ["owner/alpha#92", "branch-unknown"],
+    ]);
+    const peerHosts = [
+      { serverId: "peer-a", label: "West host", registeredLabel: "West host" },
+    ];
+
+    const result = buildWorkItems(baseInput({
+      pullRequests: prView([prOwner, prLedger, prRemote]),
+      holds,
+      sessions: [ownerRunningNoWs, ledgerRunningNoWs, remoteRunningNoWs],
+      trackedDecisions: { items: [localLedgerCard, remoteLedgerCard], diagnostics: [] },
+      peerHosts,
+    }));
+
+    for (const number of [90, 91, 92]) {
+      const item = result.items.find(i => i.pull?.number === number)!;
+      expect(item.status).toBe("for-review");
+      expect(item.decisionCount).toBe(1);
+    }
+
+    // By contrast, a positive workspacePull match on the same PR branch moves it to in-progress.
+    const onBranch = buildWorkItems(baseInput({
+      pullRequests: prView([prOwner]),
+      sessions: [{
+        ...ownerRunningNoWs,
+        workspacePull: { kind: "branch", repo: "owner/alpha", branch: "feat/owner-unknown" },
+      }],
+    }));
+    expect(onBranch.items[0]!.status).toBe("in-progress");
+    expect(onBranch.items[0]!.decisionCount).toBe(0);
+  });
 });

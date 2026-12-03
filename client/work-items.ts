@@ -221,8 +221,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
         s.id === pr.judgment?.ownerSessionId && (!ownerHost ? !s.serverId : s.serverId === ownerHost),
       ) ?? (!ownerHost ? sessions.find(s => s.id === pr.judgment?.ownerSessionId) : undefined);
       if (owner) {
-        const sameBranch = !owner.workspacePull || matchesWorkspace(pr, owner.workspacePull);
-        addLocal(owner, sameBranch);
+        addLocal(owner, matchesWorkspace(pr, owner.workspacePull));
       }
     }
 
@@ -230,8 +229,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
     if (fromLedger?.kind === "local") {
       const ledgerLocal = sessions.find(s => s.id === fromLedger.id);
       if (ledgerLocal) {
-        const sameBranch = !ledgerLocal.workspacePull || matchesWorkspace(pr, ledgerLocal.workspacePull);
-        addLocal(ledgerLocal, sameBranch);
+        addLocal(ledgerLocal, matchesWorkspace(pr, ledgerLocal.workspacePull));
       }
     }
 
@@ -247,8 +245,7 @@ function buildAllWorkItems(input: Omit<WorkItemsInput, "inFilter">): { all: Work
         s.id === remoteOwner.id && !!s.serverId && remoteOwner.hosts.some(h => h.serverId === s.serverId),
       );
       if (snapshotMatch) {
-        const sameBranch = !snapshotMatch.workspacePull || matchesWorkspace(pr, snapshotMatch.workspacePull);
-        addLocal(snapshotMatch, sameBranch);
+        addLocal(snapshotMatch, matchesWorkspace(pr, snapshotMatch.workspacePull));
         continue;
       }
       // Only navigate directly when the session is uniquely confirmed running in peers.
