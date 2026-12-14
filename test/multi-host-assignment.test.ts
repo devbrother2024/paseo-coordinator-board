@@ -683,3 +683,23 @@ test("an older assignment call without placement fields still obeys the local ho
   await expect(legacy(full)).rejects.toThrow(/상한/);
   expect(full.mac.creates.size + full.win.creates.size).toBe(0);
 });
+
+test("a local assignment without placement fields rechecks routing after the session count", async () => {
+  const s = scenario();
+  s.store.change(scope => { scope.assignmentHosts[local.serverId].limit = 3; });
+  const list = s.sdk.agents.list.bind(s.sdk.agents);
+  s.sdk.agents.list = async input => {
+    const result = await list(input);
+    if (input?.filter?.statuses) {
+      s.store.change(scope => {
+        scope.projectExcludedProviders[projectId] = [expectedRoute.provider];
+        scope.routingRevision++;
+      });
+    }
+    return result;
+  };
+  const { expectedHostId, platform, ...job } = s.job;
+  await expect(s.assign({ ...job, workspaceId: s.mac.workspace.id })).rejects.toThrow(/Preview the assignment again/);
+  expect(s.store.read().assignmentNotice?.failure).toBe("placement-changed");
+  expect(s.mac.creates.size + s.win.creates.size).toBe(0);
+});
