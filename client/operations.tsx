@@ -1,7 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
   operationState,
@@ -10,6 +10,7 @@ import {
   setProviderInclusion,
   setWorkerMode,
   updateRouting,
+  workPlacementText,
 } from "../shared/operations";
 import { canEditOperations, updateOperationsRead, type OperationsRead, type OperationsScope } from "./operations-read";
 import { resolveRoute } from "../shared/dispatch";
@@ -30,12 +31,17 @@ import { explainEmptyRoute, projectRoutingSettings } from "./route-options";
 import { DigestFeedback, type CoordinatorAction, type DigestRequest } from "./digest-request";
 import { SentRequestHistory } from "./sent-requests";
 import { WorkPlacement } from "./dispatch-hosts";
+import { coordinatorRequestDelivery, editCoordinatorRequestText, updateCoordinatorRequestOwner, type CoordinatorRequestDelivery, type CoordinatorRequestOwner, type TextDraftRetry } from "./coordinator-request-delivery";
+import { requestDraftScope } from "./coordinator-request-draft";
+import type { DraftPayloadEdit } from "./coordinator-request-draft-store";
+import { useCoordinatorRequestDraft } from "./use-coordinator-request-draft";
 import type { TaskPlatform } from "../shared/host-assignment";
 
 type Props = {
   theme: Theme;
+  hostId: string;
   settings: boolean;
-  coordinator: string | null;
+  coordinator: CoordinatorRequestOwner["coordinator"];
   configured: boolean;
   projectMembershipKey: string | null;
   scopeChanging?: boolean;
@@ -45,8 +51,10 @@ type Props = {
   digest: DigestRequest;
 };
 
-export function OperationsPanel({ theme, settings, coordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+  const coordinator = knownCoordinator ?? null;
   const { t, language, languageReady } = useBoardLanguage();
+  const sentWithoutPhotos = t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments.");
   const fetchState = useRpc(operationState),
     setup = useRpc(setupCoordinator),
     includeProvider = useRpc(setProviderInclusion),
@@ -66,18 +74,24 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   const sendWork = useRpc(requestWork);
   const [error, setError] = useState(""),
     [notice, setNotice] = useState("");
-  const [text, setText] = useState("");
+  const { text, readDraft, setText, startSend, settleSend, wasConfirmed, preserveChangedPayload,
+    loading: draftLoading, saveFailed, retrySave } = useCoordinatorRequestDraft(hostId, coordinator);
   const [sendAttempts, setSendAttempts] = useState(0);
   const [platform, setPlatform] = useState<TaskPlatform>();
   const [host, setHost] = useState<string>();
-  const photoDraft = usePhotoDraft();
+  const photoDraft = usePhotoDraft(hasPhotos => protectPayload(hasPhotos, platform, host));
+  const clearPhotos = photoDraft.clear;
   const hasRequest = Boolean(text.trim() || photoDraft.photos.length);
-  const sendRequest = { disabled: busy || !configured || !hasRequest || photoDraft.blocked, onPress: () => void postWork() };
+  const sendRequest = { disabled: busy || draftLoading || !configured || !hasRequest || photoDraft.blocked, onPress: () => void postWork() };
   const [inputFocused, setInputFocused] = useState(false);
   const [feedbackArea, setFeedbackArea] = useState<"provider" | "accounts" | "routing" | "coordinator">("provider");
   const live = useRef(false),
     generation = useRef(0);
-  const delivery = useRef({ payload: "", key: "" });
+  const delivery = useRef<CoordinatorRequestDelivery | undefined>(undefined);
+  const textRetry = useRef<TextDraftRetry | undefined>(undefined);
+  const payloadEdit = useRef<DraftPayloadEdit | undefined>(undefined);
+  const requestOwner = useRef<CoordinatorRequestOwner>({ hostId, coordinator: knownCoordinator });
+  const requestFeedback = useRef(false);
   const fetchRef = useRef(fetchState);
   const activeSettings = useRef({ readScope, selectedProject });
   useLayoutEffect(() => {
@@ -104,6 +118,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     } catch (e) {
       if (matches()) {
         setRead(previous => updateOperationsRead(previous, readScope, token, "failed"));
+        requestFeedback.current = false;
         setFeedbackArea("provider");
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -119,31 +134,47 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   useEffect(() => {
     if (readScope) void refresh();
   }, [readScope, refresh]);
-  useEffect(() => {
-    delivery.current = { payload: "", key: "" };
-    setPlatform(undefined);
-    setHost(undefined);
-  }, [coordinator]);
+  useLayoutEffect(() => {
+    const owner = updateCoordinatorRequestOwner(requestOwner.current, hostId, knownCoordinator);
+    const ownerChanged = owner !== requestOwner.current;
+    if (ownerChanged) {
+      requestOwner.current = owner;
+      delivery.current = undefined;
+      textRetry.current = undefined;
+      payloadEdit.current = undefined;
+      setPlatform(undefined);
+      setHost(undefined);
+      setInputFocused(false);
+      clearPhotos();
+    }
+    if (requestFeedback.current && (ownerChanged || settings || !knownCoordinator)) {
+      requestFeedback.current = false;
+      setNotice("");
+      setError("");
+    }
+  }, [hostId, knownCoordinator, settings, clearPhotos]);
   useEffect(() => {
     setNotice("");
     setError("");
   }, [settings, language]);
-  async function act<T>(fn: () => Promise<T>, done: string, area: typeof feedbackArea = "coordinator"): Promise<T | null> {
+  async function act<T>(fn: () => Promise<T>, done: string, area: typeof feedbackArea = "coordinator", owner?: CoordinatorRequestOwner): Promise<T | null> {
     if (pending.current) return null;
     pending.current = true;
     setBusy(true);
     setFeedbackArea(area);
+    requestFeedback.current = !!owner;
     setError("");
     setNotice("");
+    const ownsFeedback = () => !owner || (requestFeedback.current && requestOwner.current === owner);
     try {
       const value = await fn();
       if (live.current) {
         refreshBoard();
-        setNotice(done);
+        if (ownsFeedback()) setNotice(done);
       }
       return value;
     } catch (e) {
-      if (live.current) setError(e instanceof Error ? e.message : String(e));
+      if (live.current && ownsFeedback()) setError(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
       pending.current = false;
@@ -168,34 +199,81 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       setBusy(false);
     }
   }
+  function protectPayload(hasPhotos: boolean, platform?: TaskPlatform, host?: string) {
+    const placement = hasPhotos ? undefined : workPlacementText(platform, host?.trim());
+    const change = preserveChangedPayload(placement, payloadEdit.current);
+    const confirmed = change === "confirmed";
+    payloadEdit.current = confirmed ? undefined : change;
+    if (confirmed) {
+      delivery.current = undefined;
+      textRetry.current = undefined;
+      requestFeedback.current = true;
+      setFeedbackArea("coordinator");
+      setError("");
+      setNotice(sentWithoutPhotos);
+      setSendAttempts(n => n + 1);
+      setPlatform(undefined);
+      setHost(undefined);
+      clearPhotos();
+    }
+    return { placement, confirmed };
+  }
+  function editPlacement(nextPlatform?: TaskPlatform, nextHost?: string) {
+    if (nextPlatform === platform && nextHost === host) return;
+    if (protectPayload(photoDraft.latest.current.length > 0 || photoDraft.readPending.current, nextPlatform, nextHost).confirmed) return;
+    setPlatform(nextPlatform);
+    setHost(nextHost);
+  }
+  function editText(value: string) {
+    const current = readDraft();
+    if (value.trim() !== current?.text.trim()) payloadEdit.current = undefined;
+    if (!value || !current) {
+      delivery.current = undefined;
+      textRetry.current = undefined;
+    }
+    textRetry.current = editCoordinatorRequestText(textRetry.current, current?.id, value, setText);
+  }
   async function postWork() {
-    if (!coordinator || pending.current || photoDraft.blocksSubmit()) return;
+    if (!coordinator || !configured || draftLoading || pending.current || photoDraft.blocksSubmit()) return;
+    const owner = requestOwner.current;
+    if (owner.hostId !== hostId || owner.coordinator !== coordinator) return;
     const images = photoDraft.latest.current;
-    const message = text.trim();
+    const { placement, confirmed } = protectPayload(images.length > 0, platform, host);
+    if (confirmed) return;
+    const draft = readDraft();
+    const message = draft?.text.trim() ?? "";
     if (!message && !images.length) return;
-    const payload = JSON.stringify([coordinator, message, images.map(photo => photo.id), platform, host]);
-    if (delivery.current.payload !== payload) delivery.current = {
-      payload,
-      key: "board-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
-    };
+    const previous = wasConfirmed(delivery.current?.draftId) ? undefined : delivery.current;
+    const attempt = coordinatorRequestDelivery(previous, {
+      coordinator, text: message, imageIds: images.map(photo => photo.id), platform, host, draftId: draft?.id,
+    });
+    delivery.current = attempt;
+    textRetry.current = undefined;
+    payloadEdit.current = undefined;
+    const send = startSend(draft, { draftId: attempt.draftId, placement });
     const receipt = await act(
       async () => {
-        const result = await sendWork({ coordinator, requestKey: delivery.current.key, text: message, platform, host,
+        const result = await sendWork({ coordinator, requestKey: attempt.key, text: message, platform, host,
           ...(images.length > 0 && { images: images.map(photo => photo.image) }) });
         if (!result.ok) throw Error(t("전송을 확인하지 못했습니다. 다시 시도해 주세요.", "Delivery was not confirmed. Please retry."));
         return result;
       },
       images.length
         ? t(`사진 ${images.length}장과 함께 코디네이터에게 요청을 보냈습니다.`, `Sent the request to the coordinator with ${images.length} photo${images.length === 1 ? "" : "s"}.`)
-        : t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments."),
+        : sentWithoutPhotos,
+      "coordinator", owner,
     );
+    settleSend(send, !!receipt);
     if (live.current) setSendAttempts(n => n + 1);
-    if (receipt && live.current) {
-      delivery.current = { payload: "", key: "" };
-      setText("");
+    if (!live.current || requestOwner.current !== owner) return;
+    if (receipt) {
+      delivery.current = undefined;
+      payloadEdit.current = undefined;
       setPlatform(undefined);
       setHost(undefined);
-      photoDraft.clear();
+      clearPhotos();
+    } else if (draft && !images.length) {
+      textRetry.current = { draftId: draft.id, text: message, latestDraftId: draft.id };
     }
   }
   if (!settings && !configured && !coordinator) return null;
@@ -331,23 +409,30 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       <Text accessibilityRole="header" style={heading}>{t("코디네이터", "Coordinator")}</Text>
       {coordinator && openCoordinator && <SessionChip theme={theme} label={t("코디네이터 세션", "Coordinator session")} accessibilityLabel={t("코디네이터 세션 열기", "Open coordinator session")} onPress={() => openCoordinator(coordinator)} />}
     </View>
-    {coordinator ? <>
+    {coordinator ? <Fragment key={requestDraftScope(hostId, coordinator)}>
       <Text style={{ color, fontWeight: "600" }}>{t("코디네이터에게 맡길 일", "Request for the coordinator")}</Text>
-      <PhotoComposer theme={theme} disabled={busy} draft={photoDraft} text={text} showHint
+      <PhotoComposer theme={theme} disabled={busy || draftLoading} draft={photoDraft} text={text} showHint
         openSession={openCoordinator ? () => openCoordinator(coordinator) : undefined}>
-        <AutoGrowInput send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
+        <AutoGrowInput send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={draftLoading ? t("저장한 초안을 불러오는 중…", "Loading saved draft…") : t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
           placeholderTextColor={muted} style={{ minHeight: 64,
             padding: 10, textAlignVertical: "top", color,
             backgroundColor: theme.colors.surface0, borderColor: inputFocused ? theme.colors.accent : muted, borderWidth: 2, borderRadius: 7 }}
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
-          editable={!busy} multiline maxLength={24000} onChangeText={setText} />
+          editable={!busy && !draftLoading} multiline maxLength={24000} onChangeText={editText} />
       </PhotoComposer>
-      <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
+      {saveFailed && <View style={{ gap: 6 }}>
+        <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.statusWarning }}>
+          {t("이 기기의 초안을 불러오거나 저장하지 못했습니다.", "Could not load or save this draft on this device.")}
+        </Text>
+        <Button theme={theme} label={t("다시 시도", "Retry")} disabled={busy || draftLoading} onPress={() => void retrySave()} />
+      </View>}
+      <WorkPlacement theme={theme} platform={platform} host={host} disabled={busy || draftLoading}
+        setPlatform={value => editPlacement(value, host)} setHost={value => editPlacement(platform, value)} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />
       </View>
       <Text style={{ color: muted }}>{!configured ? t("설정에서 관리할 프로젝트를 선택해 주세요.", "Choose a project to manage in Settings.") : t("작업 요청은 코디네이터에게 전달됩니다.", "Work requests go to the coordinator.")}</Text>
-    </> : <>
+    </Fragment> : <>
       <Text style={{ color: muted }}>{loading ? t("사용할 수 있는 모델을 확인하고 있습니다.", "Checking available models\u2026") :
         model ? t(`연결된 모델로 운영 세션을 만듭니다 · ${routeName(model, t)}`, `Create a coordinator session with ${routeName(model, t)}`) :
         data ? explainEmptyRoute(data, "M", t) : t("설정에서 실행기와 모델을 새로 고쳐 주세요.", "Refresh providers and models in Settings.")}</Text>
