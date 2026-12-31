@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Text, View, Pressable } from "react-native";
+import { Text, View, Pressable, ScrollView, Platform } from "react-native";
 import {
   operationState,
   requestWork,
@@ -78,13 +78,20 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   const prefix = skillPrefix(text, cursor);
   const skillOpen = prefix !== undefined && !dismissed;
   useEffect(() => {
-    if (!skillOpen) return;
+    if (!coordinator) return;
     let active = true;
     void fetchSkills({}).then(names => { if (active) setSkills(names); }).catch(() => { if (active) setSkills([]); });
     return () => { active = false; };
-  }, [skillOpen, fetchSkills]);
-  const [recentSkills, setRecentSkills] = useState<string[]>([]);
-  const matches = skillOpen ? searchSkills(skills, prefix ?? "", 8, recentSkills) : [];
+  }, [coordinator, skillOpen, fetchSkills]);
+  const [recentSkills, setRecentSkills] = useState<string[]>(() => {
+    if (Platform.OS !== "web" || typeof window === "undefined") return [];
+    try { const raw: unknown = JSON.parse(window.localStorage.getItem("coordinator-board.recent-skills.v1") ?? "[]"); return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string" && /^[a-zA-Z0-9_-]+$/.test(x)).slice(0,30) : []; } catch { return []; }
+  });
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof window === "undefined") return;
+    try { window.localStorage.setItem("coordinator-board.recent-skills.v1", JSON.stringify(recentSkills)); } catch {}
+  }, [recentSkills]);
+  const matches = skillOpen ? searchSkills(skills, prefix ?? "", 30, recentSkills) : [];
   const highlight = (value: string) => highlightSkill(value, prefix ?? "").map((part, i) => <Text key={i} style={part.match ? {fontWeight:"800", textDecorationLine:"underline"} : undefined}>{part.text}</Text>);
 
   useEffect(() => { setActiveSkill(0); }, [prefix]);
@@ -381,7 +388,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
           editable={!busy} multiline maxLength={24000} onChangeText={value => { setCursor(undefined); setDismissed(false); setText(value); }} />
       </PhotoComposer>
-      {matches.length > 0 && <View style={{gap:4}}>{matches.map((skill, i) => <Pressable key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{padding:8,borderRadius:7,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : theme.colors.border,backgroundColor:theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</View>}
+      {matches.length > 0 && <ScrollView keyboardShouldPersistTaps="handled" style={{maxHeight:240, borderWidth:1,borderColor:theme.colors.border,borderRadius:7,backgroundColor:theme.colors.surface0}} contentContainerStyle={{gap:4,padding:4}}>{matches.map((skill, i) => <Pressable key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{padding:8,borderRadius:7,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : theme.colors.border,backgroundColor:theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</ScrollView>}
       <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />
