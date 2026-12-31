@@ -7,11 +7,11 @@ import { SendTextInput, type SendAction } from "./send-input";
 const web = Platform.OS === "web";
 const DEFAULT_MIN_HEIGHT = 56;
 
-type Props = ComponentProps<typeof TextInput> & { send?: SendAction; onOverflowChange?: (overflows: boolean | undefined) => void };
+type Props = ComponentProps<typeof TextInput> & { send?: SendAction; onWebKeyDown?: Parameters<typeof SendTextInput>[0]["onWebKeyDown"]; onOverflowChange?: (overflows: boolean | undefined) => void };
 
 // A multi-line input that is as tall as its text, from the style's minHeight up to a share of the window, then scrolls inside.
 // A single-line input (multiline off) is passed through untouched.
-export function AutoGrowInput({ send, style, multiline, value, onLayout, onContentSizeChange, onOverflowChange, ...props }: Props) {
+export function AutoGrowInput({ send, onWebKeyDown, style, multiline, value, onLayout, onContentSizeChange, onOverflowChange, ...props }: Props) {
   const { height: windowHeight } = useWindowDimensions();
   const input = useRef<unknown>(null);
   const [content, setContent] = useState<number>();
@@ -50,5 +50,5 @@ export function AutoGrowInput({ send, style, multiline, value, onLayout, onConte
       onContentSizeChange?.(event);
     },
   };
-  return send ? <SendTextInput send={send} {...fields} /> : <TextInput {...fields} />;
+  return send ? <SendTextInput onWebKeyDown={onWebKeyDown} send={send} {...fields} /> : <TextInput {...fields} />;
 }

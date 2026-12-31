@@ -1,3 +1,5 @@
+import { skillCatalog } from "./shared/skill-picker";
+import { listSkills } from "./server/skill-picker";
 import type { ReplyEntry } from "./shared/reply-history";
 import { randomUUID } from "node:crypto";
 import { canChangeQueue, manageQueuedAnswer, parallelWait, queueProvider, steerProvider, type QueueView } from "./shared/busy-delivery";
@@ -54,6 +56,7 @@ import { coveredSessionIds, decorateReviewWait, reviewWaitThreshold } from "./se
 import { answeredRequests } from "./shared/answered-requests";
 
 export default function contribute(server: PluginServerContext) {
+  server.handle(skillCatalog, () => listSkills());
   server.registerSettings(hostVisibility);
   server.registerSettings(answeredRequests);
   const queueSettings = server.registerSettings(parallelWait);

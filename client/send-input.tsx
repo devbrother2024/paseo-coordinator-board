@@ -1,5 +1,5 @@
 import { TextInput } from "@getpaseo/plugin/client/ui";
-import { useEffect, useId, useState, type ComponentProps } from "react";
+import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent, type ComponentProps } from "react";
 import { Platform } from "react-native";
 import { Button } from "./controls";
 import { isSendShortcut, sendModifier } from "./send-shortcut";
@@ -8,11 +8,12 @@ export type SendAction = { disabled: boolean; onPress: () => void };
 
 const modifier = Platform.OS === "web" && typeof navigator !== "undefined" ? sendModifier(navigator.platform) : null;
 
-export function SendTextInput({ send, ...props }: ComponentProps<typeof TextInput> & { send: SendAction }) {
+export function SendTextInput({ send, onWebKeyDown, ...props }: ComponentProps<typeof TextInput> & { send: SendAction; onWebKeyDown?: (event: ReactKeyboardEvent<HTMLDivElement>["nativeEvent"]) => void }) {
   const input = <TextInput {...props} />;
   if (!modifier) return input;
   return <div style={{ display: "flex", flexDirection: "column" }} onKeyDownCapture={event => {
-    if (event.defaultPrevented || !isSendShortcut(event.nativeEvent, modifier)) return;
+    onWebKeyDown?.(event.nativeEvent);
+    if (event.nativeEvent.defaultPrevented || event.defaultPrevented || !isSendShortcut(event.nativeEvent, modifier)) return;
     event.preventDefault();
     event.stopPropagation();
     if (!event.repeat && !send.disabled) send.onPress();

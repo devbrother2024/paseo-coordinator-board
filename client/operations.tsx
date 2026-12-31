@@ -1,3 +1,5 @@
+import { skillCatalog } from "../shared/skill-picker";
+import { skillPrefix, insertSkill, skillRange } from "../shared/skill-reference";
 import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
@@ -67,6 +69,40 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   const [error, setError] = useState(""),
     [notice, setNotice] = useState("");
   const [text, setText] = useState("");
+  const fetchSkills = useRpc(skillCatalog);
+  const [skills, setSkills] = useState<{name: string; description: string}[]>([]);
+  const [cursor, setCursor] = useState<number>();
+  const [activeSkill, setActiveSkill] = useState(0);
+  const [dismissed, setDismissed] = useState(false);
+  const [selection, setSelection] = useState<{start: number; end: number}>();
+  const prefix = skillPrefix(text, cursor);
+  const skillOpen = prefix !== undefined && !dismissed;
+  useEffect(() => {
+    if (!skillOpen) return;
+    let active = true;
+    void fetchSkills({}).then(names => { if (active) setSkills(names); }).catch(() => { if (active) setSkills([]); });
+    return () => { active = false; };
+  }, [skillOpen, fetchSkills]);
+  const matches = skillOpen ? skills.filter(skill => skill.name.toLowerCase().startsWith((prefix ?? "").toLowerCase())).slice(0, 8) : [];
+
+  useEffect(() => { setActiveSkill(0); }, [prefix]);
+  function chooseSkill(name: string) {
+    const range = skillRange(text, cursor);
+    if (!range) return;
+    const next = insertSkill(text, name, cursor);
+    const position = range.start + name.length + 1 + (/^\s/.test(text.slice(range.end)) ? 0 : 1);
+    setText(next); setCursor(position); setSelection({start: position, end: position}); setDismissed(true);
+  }
+  function skillKey(event: {key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; isComposing?: boolean; preventDefault(): void; stopPropagation(): void}) {
+    if (!matches.length || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.isComposing) return;
+    if (!["ArrowDown", "ArrowUp", "Tab", "Enter", "Escape"].includes(event.key)) return;
+    event.preventDefault(); event.stopPropagation();
+    if (event.key === "Escape") setDismissed(true);
+    else if (event.key === "ArrowDown") setActiveSkill(i => (i + 1) % matches.length);
+    else if (event.key === "ArrowUp") setActiveSkill(i => (i + matches.length - 1) % matches.length);
+    else chooseSkill(matches[activeSkill % matches.length].name);
+  }
+
   const [sendAttempts, setSendAttempts] = useState(0);
   const [platform, setPlatform] = useState<TaskPlatform>();
   const [host, setHost] = useState<string>();
@@ -335,13 +371,14 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       <Text style={{ color, fontWeight: "600" }}>{t("코디네이터에게 맡길 일", "Request for the coordinator")}</Text>
       <PhotoComposer theme={theme} disabled={busy} draft={photoDraft} text={text} showHint
         openSession={openCoordinator ? () => openCoordinator(coordinator) : undefined}>
-        <AutoGrowInput send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
+        <AutoGrowInput onWebKeyDown={skillKey} selection={selection} onSelectionChange={event => { setCursor(event.nativeEvent.selection.end); setSelection(undefined); }} send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
           placeholderTextColor={muted} style={{ minHeight: 64,
             padding: 10, textAlignVertical: "top", color,
             backgroundColor: theme.colors.surface0, borderColor: inputFocused ? theme.colors.accent : muted, borderWidth: 2, borderRadius: 7 }}
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
-          editable={!busy} multiline maxLength={24000} onChangeText={setText} />
+          editable={!busy} multiline maxLength={24000} onChangeText={value => { setCursor(undefined); setDismissed(false); setText(value); }} />
       </PhotoComposer>
+      {matches.length > 0 && <View style={wrap}>{matches.map((skill, i) => <View key={skill.name}><Button theme={theme} disabled={busy} selected={i === activeSkill % matches.length} label={"$" + skill.name} onPress={() => chooseSkill(skill.name)} />{skill.description && <Text style={{color: muted, maxWidth: 320}}>{skill.description}</Text>}</View>)}</View>}
       <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />
