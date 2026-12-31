@@ -1,3 +1,4 @@
+import { caretRect } from "./skill-caret";
 import { skillCatalog } from "../shared/skill-picker";
 import { skillPrefix, insertSkill, skillRange, searchSkills, highlightSkill, rememberSkill } from "../shared/skill-reference";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -92,6 +93,18 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     try { window.localStorage.setItem("coordinator-board.recent-skills.v1", JSON.stringify(recentSkills)); } catch {}
   }, [recentSkills]);
   const matches = skillOpen ? searchSkills(skills, prefix ?? "", 30, recentSkills) : [];
+  const [caret, setCaret] = useState<{left:number;top:number;bottom:number}>();
+  const menuId = useRef("skill-menu-" + Math.random().toString(36).slice(2));
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined" || !skillOpen) return;
+    const update = () => { const input = document.activeElement; if (input instanceof HTMLTextAreaElement) setCaret(caretRect(input)); };
+    update(); window.addEventListener("resize",update); window.addEventListener("scroll",update,true);
+    return () => { window.removeEventListener("resize",update); window.removeEventListener("scroll",update,true); };
+  }, [skillOpen,text,cursor]);
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined" || !matches.length) return;
+    document.getElementById(menuId.current + "-" + (activeSkill % matches.length))?.scrollIntoView({block:"nearest"});
+  }, [activeSkill,matches.length]);
   const highlight = (value: string) => highlightSkill(value, prefix ?? "").map((part, i) => <Text key={i} style={part.match ? {fontWeight:"800", textDecorationLine:"underline"} : undefined}>{part.text}</Text>);
 
   useEffect(() => { setActiveSkill(0); }, [prefix]);
@@ -388,7 +401,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
           editable={!busy} multiline maxLength={24000} onChangeText={value => { setCursor(undefined); setDismissed(false); setText(value); }} />
       </PhotoComposer>
-      {matches.length > 0 && <ScrollView keyboardShouldPersistTaps="handled" style={{maxHeight:240, borderWidth:1,borderColor:theme.colors.border,borderRadius:7,backgroundColor:theme.colors.surface0}} contentContainerStyle={{gap:4,padding:4}}>{matches.map((skill, i) => <Pressable key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{padding:8,borderRadius:7,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : theme.colors.border,backgroundColor:theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</ScrollView>}
+      {matches.length > 0 && (Platform.OS === "web" && caret ? <div style={{position:"fixed",zIndex:1000,left:Math.max(4,Math.min(caret.left,window.innerWidth-344)),top:caret.bottom+244>window.innerHeight ? Math.max(4,caret.top-244) : caret.bottom,width:340}}><ScrollView keyboardShouldPersistTaps="handled" style={{maxHeight:240, borderWidth:1,borderColor:theme.colors.border,borderRadius:7,backgroundColor:theme.colors.surface0}} contentContainerStyle={{gap:4,padding:4}}>{matches.map((skill, i) => <Pressable nativeID={menuId.current + "-" + i} key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{padding:8,borderRadius:7,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : theme.colors.border,backgroundColor:theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</ScrollView></div> : <ScrollView keyboardShouldPersistTaps="handled" style={{maxHeight:240, borderWidth:1,borderColor:theme.colors.border,borderRadius:7,backgroundColor:theme.colors.surface0}} contentContainerStyle={{gap:4,padding:4}}>{matches.map((skill, i) => <Pressable nativeID={menuId.current + "-" + i} key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{padding:8,borderRadius:7,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : theme.colors.border,backgroundColor:theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</ScrollView>)}
       <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />
