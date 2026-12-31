@@ -1,8 +1,16 @@
-# Implementation plan
+# Plan: 스킬 참조 검색 구현과 검증
 
-Status: written after prototype implementation; maintainer approval pending.
+생성: 2026-12-31 (참고 구현 뒤 작성)
+상태: 승인 대기, 참고 구현은 병합하지 않는다.
 
-1. Add catalog RPC and bounded metadata reader; verify absent directories and duplicates.
-2. Add reference parsing and ranked search with regression tests.
-3. Connect composer selection and keyboard navigation; validate desktop and mobile interaction.
-4. Run typecheck, full tests, packaging and cross-platform CI. Verify provider resolution separately. Keep the feature PR draft until maintainer confirms the contribution path.
+## 순서
+
+1. Intent PR에서 범위를 합의한다.
+2. 승인 뒤 spec PR에서 RPC와 화면 계약을 합의한다.
+3. 승인 뒤 기능 PR에서 목록 조회, 검색, 참조 삽입, 키보드 이동과 최근 선택을 구현한다.
+4. 타입 검사, 전체 시험, ZIP 생성 및 무결성 검사와 운영체제별 CI를 확인한다.
+5. 실제 화면과 실행기별 검증 결과를 PR에 기록한다.
+
+## 위험
+
+브라우저별 커서 측정, 작은 화면에서 목록 배치, 실행기별 스킬 해석 차이. 미검증 항목은 완료로 표시하지 않는다.

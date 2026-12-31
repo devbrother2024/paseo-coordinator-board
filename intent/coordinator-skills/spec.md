@@ -1,5 +1,22 @@
-# Specification
+# Spec: 스킬 목록 조회와 참조 선택의 동작 계약
 
-Status: retrospective draft; maintainer approval pending.
+생성: 2026-12-31 (참고 구현 뒤 작성)
+상태: 제안, 승인 대기
 
-A read-only RPC returns names and bounded descriptions from optional conventional home skill directories, deduplicated by name. No file paths or skill bodies are returned. Exact, prefix, token prefix, substring and description matches are ranked in that order, case-insensitively, with at most eight results. A reference at the cursor is replaced without altering other text. Web arrows navigate, Tab/Enter select, Escape dismisses; modified send shortcuts remain separate. Missing directories yield an empty catalog. Selection is not execution; provider resolution is a separate capability and must be verified. Mobile pointer selection and live desktop cursor behavior require manual validation. No persistence or session permission changes.
+## 동작 계약
+
+읽기 전용 RPC는 선택적인 홈 스킬 디렉터리에서 이름과 길이를 제한한 설명을 반환한다. 같은 이름은 하나로 합친다. 경로나 본문은 반환하지 않는다. 정확한 이름, 이름 접두사, 단어 접두사, 중간 문자열, 설명 순으로 정렬하고 같은 관련도에서는 최근 선택을 우선한다. 최대 30개를 표시한다.
+
+## 화면과 경계
+
+웹·데스크톱에서 방향키로 이동하고 Tab/Enter로 선택하며 Esc로 닫는다. 기존 전송 단축키를 유지한다. 커서의 참조 범위만 바꾼다. 목록은 화면 경계에 맞추고 모바일에서는 인라인으로 표시한다. 웹의 최근 선택은 로컬 저장소에 최대 30개 보관한다. 저장 실패나 디렉터리 부재는 기존 입력을 막지 않는다.
+
+## 시험 기준
+
+- 이름 일부와 설명 검색, 순위, 중복 제거, 참조 앞뒤 문장 보존을 단위 시험으로 확인한다.
+- 좁은 화면, 밝은·어두운 테마, 키보드 선택, 재시작 후 복원은 실제 화면에서 확인한다.
+- 실행기별 참조 해석을 별도로 확인한다. 선택 자체는 실행이나 전송이 아니다.
+
+## 열린 질문
+
+실행기별 스킬 검색 경로와 원격 호스트 범위, 모바일 영구 저장은 유지관리자와 합의가 필요하다.
