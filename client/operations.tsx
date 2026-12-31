@@ -1,5 +1,5 @@
 import { skillCatalog } from "../shared/skill-picker";
-import { skillPrefix, insertSkill, skillRange } from "../shared/skill-reference";
+import { skillPrefix, insertSkill, skillRange, searchSkills } from "../shared/skill-reference";
 import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
@@ -83,7 +83,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     void fetchSkills({}).then(names => { if (active) setSkills(names); }).catch(() => { if (active) setSkills([]); });
     return () => { active = false; };
   }, [skillOpen, fetchSkills]);
-  const matches = skillOpen ? skills.filter(skill => skill.name.toLowerCase().startsWith((prefix ?? "").toLowerCase())).slice(0, 8) : [];
+  const matches = skillOpen ? searchSkills(skills, prefix ?? "") : [];
 
   useEffect(() => { setActiveSkill(0); }, [prefix]);
   function chooseSkill(name: string) {
