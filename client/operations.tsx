@@ -1,10 +1,10 @@
 import { skillCatalog } from "../shared/skill-picker";
-import { skillPrefix, insertSkill, skillRange, searchSkills } from "../shared/skill-reference";
+import { skillPrefix, insertSkill, skillRange, searchSkills, highlightSkill, rememberSkill } from "../shared/skill-reference";
 import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Text, View, Pressable } from "react-native";
 import {
   operationState,
   requestWork,
@@ -83,7 +83,9 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     void fetchSkills({}).then(names => { if (active) setSkills(names); }).catch(() => { if (active) setSkills([]); });
     return () => { active = false; };
   }, [skillOpen, fetchSkills]);
-  const matches = skillOpen ? searchSkills(skills, prefix ?? "") : [];
+  const [recentSkills, setRecentSkills] = useState<string[]>([]);
+  const matches = skillOpen ? searchSkills(skills, prefix ?? "", 8, recentSkills) : [];
+  const highlight = (value: string) => highlightSkill(value, prefix ?? "").map((part, i) => <Text key={i} style={part.match ? {fontWeight:"800", textDecorationLine:"underline"} : undefined}>{part.text}</Text>);
 
   useEffect(() => { setActiveSkill(0); }, [prefix]);
   function chooseSkill(name: string) {
@@ -91,6 +93,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     if (!range) return;
     const next = insertSkill(text, name, cursor);
     const position = range.start + name.length + 1 + (/^\s/.test(text.slice(range.end)) ? 0 : 1);
+    setRecentSkills(old => rememberSkill(old, name));
     setText(next); setCursor(position); setSelection({start: position, end: position}); setDismissed(true);
   }
   function skillKey(event: {key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; isComposing?: boolean; preventDefault(): void; stopPropagation(): void}) {
@@ -378,7 +381,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
           editable={!busy} multiline maxLength={24000} onChangeText={value => { setCursor(undefined); setDismissed(false); setText(value); }} />
       </PhotoComposer>
-      {matches.length > 0 && <View style={wrap}>{matches.map((skill, i) => <View key={skill.name}><Button theme={theme} disabled={busy} selected={i === activeSkill % matches.length} label={"$" + skill.name} onPress={() => chooseSkill(skill.name)} />{skill.description && <Text style={{color: muted, maxWidth: 320}}>{skill.description}</Text>}</View>)}</View>}
+      {matches.length > 0 && <View style={{gap:4}}>{matches.map((skill, i) => <Pressable key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{padding:8,borderRadius:7,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : theme.colors.border,backgroundColor:theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</View>}
       <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />

@@ -17,3 +17,9 @@ test('ranks exact, prefix, token, substring and description matches', () => {
   expect(searchSkills(skills,'leet',2)).toHaveLength(2);
   expect(searchSkills(skills,'missing')).toEqual([]);
 });
+import { highlightSkill, rememberSkill } from '../shared/skill-reference';
+test('highlights every case-insensitive occurrence and ranks recent ties', () => {
+  expect(highlightSkill('Fleet fleet','fleet')).toEqual([{text:'Fleet',match:true},{text:' ',match:false},{text:'fleet',match:true}]);
+  expect(rememberSkill(['a','b'],'b')).toEqual(['b','a']);
+  expect(searchSkills([{name:'a-fleet',description:''},{name:'b-fleet',description:''}], 'fleet',8,['b-fleet']).map(s=>s.name)).toEqual(['b-fleet','a-fleet']);
+});
